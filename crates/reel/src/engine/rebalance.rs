@@ -361,7 +361,8 @@ fn free_shards<Backend: Io>(state: &EngineState<Backend>, cache: usize, bytes: u
             freed += bytes;
         }
         given += freed;
-        let live = whole.shard_count().min(state.cache_ceilings[place].load(Ordering::Acquire));
+        // a block cache spreads its blocks over the shards its floor has brought in, under the ceiling
+        let live = whole.shard_count().min(state.cache_ceilings[place].load(Ordering::Acquire)).min(state.cache_floors[place].load(Ordering::Acquire));
         match block_at(state, place) {
             Some(block) => block.set_live_shards(live),
             None => state.spot.set_live_shards(live),

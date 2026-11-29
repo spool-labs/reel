@@ -1000,11 +1000,23 @@ fn seats_together_agree() {
     }
 }
 
+// grow a store's block caches whole past their floors, for the tests that take every block a walk read to stay cached
+fn grow_block_caches_whole(store: &Store) {
+    for floor in &store.state.cache_floors {
+        floor.store(usize::MAX, Ordering::Release);
+    }
+    while reel::engine::reserve_job::bring_back_caches(&store.state, u64::MAX) > 0 {}
+    for cache in [Some(&store.state.row_cache), Some(&store.state.filter_cache), store.state.complete_cache.as_ref()].into_iter().flatten() {
+        cache.set_live_shards(usize::MAX);
+    }
+}
+
 // a list one past a batch's room seats in two even batches, so every segment over the key seats together and none alone
 #[test]
 fn seats_split_evenly() {
     let io = SimulatedIo::new(Seed(61));
     let store = open(&io);
+    grow_block_caches_whole(&store);
     hold_compaction(&store, true);
     let segments = reel::engine::scan_state::SEAT_BATCH as u64 + 1;
     for round in 0..segments {

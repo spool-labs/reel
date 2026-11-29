@@ -19,10 +19,16 @@ const BUDGET: ByteCount = ByteCount(512 * 1024 * 1024);
 const TICK: Nanoseconds = Nanoseconds(10_000_000);
 const STEPS: u64 = 400_000;
 const VALUE_BYTES: usize = 1024 * 1024;
+// small enough that a few values fill a segment
+const SMALL_SEGMENT: ByteCount = ByteCount(8 * 1024 * 1024);
 
 type Store = ReelStore<SimulatedIo>;
 
 fn open(io: &SimulatedIo) -> Store {
+    open_sized(io, None)
+}
+
+fn open_sized(io: &SimulatedIo, segment_bytes: Option<ByteCount>) -> Store {
     let config = StoreConfig {
         memory_budget: BUDGET,
         max_memory: None,
@@ -31,7 +37,7 @@ fn open(io: &SimulatedIo) -> Store {
             name: "idle".to_string(),
             roots: vec![PathBuf::from(ROOT)],
             sync: SyncPolicy::Never,
-            device: Default::default(), open_segments: None, segment_bytes: None, lifetime_groups: None,
+            device: Default::default(), open_segments: None, segment_bytes, lifetime_groups: None,
         }],
         columns: vec![ColumnConfig {
             id: COLUMN,
@@ -70,6 +76,26 @@ fn seals(store: &Store) -> u64 {
     store.state.volumes[0].seals_done.load(Ordering::Acquire)
 }
 
+fn idle_seals(store: &Store) -> u64 {
+    store.state.volumes[0].idle_seals.load(Ordering::Acquire)
+}
+
+// segments that fill under steady writes seal full, and a full seal is no idle seal
+#[test]
+fn full_seals_count_no_idle() {
+    let io = SimulatedIo::new(Seed(8));
+    let store = open_sized(&io, Some(SMALL_SEGMENT));
+    // the jobs run between the puts, so the row job looks at each segment while it fills, as it does beside a live writer
+    let value = vec![7; VALUE_BYTES];
+    for number in 0..SMALL_SEGMENT.0 * 3 / VALUE_BYTES as u64 {
+        store.put(COLUMN, format!("key-{number:04}").as_bytes(), &value).expect("put");
+        settle(&io);
+    }
+    assert!(seals(&store) >= 2, "the writes filled no segment: {} seals", seals(&store));
+    assert_eq!(idle_seals(&store), 0, "full seals counted as idle");
+    store.close().expect("close");
+}
+
 // a segment above the size seals a few seconds after its last write, with no ask
 #[test]
 fn large_seals() {
@@ -81,6 +107,7 @@ fn large_seals() {
     io.advance_clock(IDLE_SEAL_AFTER);
     settle(&io);
     assert_eq!(seals(&store), 1);
+    assert_eq!(idle_seals(&store), 1);
     store.close().expect("close");
 }
 

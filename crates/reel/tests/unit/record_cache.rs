@@ -173,10 +173,15 @@ fn fresh_cache_grows_with_its_room() {
         room.grow_to(room.reserved()).expect("grow");
     }
     assert!(rooms.iter().all(|room| room.committed() == room.reserved()), "a room stopped short of its share");
-    let grown = fill(&cache, 2 * VALUES);
+    // the job doubles the indexes that filled, as it grows the rooms, and the next fills take values in past them
+    let mut grown = 0;
+    for round in 0..INDEX_DOUBLINGS {
+        let _doubled = cache.double_full_indexes();
+        grown = fill(&cache, (2 + round) * VALUES);
+    }
     assert!(grown > first, "a grown cache held {grown} values against {first}");
     let mut out = Vec::new();
-    for offset in 2 * VALUES..3 * VALUES {
+    for offset in (1 + INDEX_DOUBLINGS) * VALUES..(2 + INDEX_DOUBLINGS) * VALUES {
         if cache.get(SEGMENT, FileOffset(offset), KEY, &mut out) == CacheLookup::Hit {
             assert_eq!(out, value(offset, 200));
         }
@@ -219,4 +224,26 @@ fn a_second_cut_gives_back_what_grew() {
     println!("in memory at open {start}, after a cut {after_cut} ({first} given), after the caps lift and a step {regrown}, after a second cut {after_second} ({second} given)");
     assert!(regrown > after_cut, "the rooms never grew back");
     assert_eq!(after_second, after_cut, "a second cut left {} bytes in memory under caps of one extent", after_second - after_cut);
+}
+
+// rounds of the job's index doubling a fresh cache takes to reach its plan
+const INDEX_DOUBLINGS: u64 = 4;
+
+// a fresh cache's index starts at a part of what its share plans, so an empty cache holds far less than a whole one, and a full index
+// asks the job to double it, after which it takes values in again
+#[test]
+fn a_fresh_index_starts_small_and_doubles_on_the_job() {
+    let fresh = RecordCache::fresh(CACHE_BYTES, None, CACHE_BYTES).expect("build cache");
+    let whole = RecordCache::new(CACHE_BYTES, None).expect("build cache");
+    assert!(fresh.index_slots() * 4 <= whole.index_slots(), "a fresh index planned {} slots against {}", fresh.index_slots(), whole.index_slots());
+    let before = fresh.index_slots();
+    for offset in 0..VALUES {
+        read_twice(&fresh, offset, &value(offset, 8));
+    }
+    assert!(fresh.double_full_indexes(), "no index filled and asked to double");
+    assert!(fresh.index_slots() > before);
+    for offset in VALUES..2 * VALUES {
+        read_twice(&fresh, offset, &value(offset, 8));
+    }
+    assert!(fresh.value_count() > 0, "a doubled index took nothing in");
 }

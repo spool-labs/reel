@@ -3783,6 +3783,7 @@ fn run_cache_seed(seed: u64) {
     let mut both = config(CAPACITY);
     both.columns.push(ColumnConfig { id: PLAIN, name: "plain".to_string(), index: ColumnIndex::Plain, least_rows: None, ..both.columns[0].clone() });
     let store = ReelStore::open(io.clone(), &both).expect("open");
+    grow_block_caches_whole(&store);
     assert!(store.state.spot.shard_bytes() >= 4_096, "the store has no spot index to give back");
     store.state.volumes[0].holds.compaction.store(true, Ordering::Release);
     store.state.volumes[0].holds.reclaim.store(true, Ordering::Release);
@@ -3855,6 +3856,7 @@ fn the_ladder_gives_caches_back_before_an_index() {
     let mut both = config(CAPACITY);
     both.columns.push(ColumnConfig { id: PLAIN, name: "plain".to_string(), index: ColumnIndex::Plain, least_rows: None, ..both.columns[0].clone() });
     let store = ReelStore::open(io.clone(), &both).expect("open");
+    grow_block_caches_whole(&store);
     let model = fill_for_reopen(&store, &io, KEYS);
     for number in 0..KEYS {
         store.put(PLAIN, &key(number), b"plain").expect("put");
@@ -3910,6 +3912,40 @@ fn the_ladder_gives_caches_back_before_an_index() {
     store.close().expect("close");
 }
 
+// grow a store's block caches whole past their floors, as the pressure ladder's tests over whole caches want
+fn grow_block_caches_whole(store: &Store) {
+    for floor in &store.state.cache_floors {
+        floor.store(usize::MAX, Ordering::Release);
+    }
+    while reel::engine::reserve_job::bring_back_caches(&store.state, u64::MAX) > 0 {}
+    for cache in [Some(&store.state.row_cache), Some(&store.state.filter_cache), store.state.complete_cache.as_ref()].into_iter().flatten() {
+        cache.set_live_shards(usize::MAX);
+    }
+}
+
+// a block cache opens at its floor, and inserts that push out blocks reads used make the job double the floor and bring its new shards
+// in, so the cache grows to what reads use
+#[test]
+fn block_cache_floors_grow_when_read_blocks_are_pushed_out() {
+    let io = SimulatedIo::new(Seed(58));
+    let store = open(&io, CAPACITY);
+    let cache = &store.state.row_cache;
+    let (shards, absent) = (cache.shard_count(), cache.absent_shards());
+    assert_eq!(absent, shards - 1, "the row cache opened past its floor");
+    // each block is read right after it goes in, so the blocks the one shard pushes out are blocks reads used
+    let block = vec![7; 64];
+    for offset in 0..(shards * 64) as u32 {
+        let key = reel::segment::block_cache::BlockKey { segment: SegmentNumber(1), offset };
+        cache.insert(key, &block);
+        let _read = cache.with(key, <[u8]>::len);
+    }
+    assert!(cache.hot_evictions.iter().map(|count| count.load(Ordering::Relaxed)).sum::<u64>() > 0, "no read block was pushed out");
+    reel::engine::reserve_job::grow_block_floors(&store.state, u64::MAX);
+    assert!(cache.absent_shards() < absent, "the floor didn't grow: {} of {shards} shards absent", cache.absent_shards());
+    assert_eq!(store.state.cache_floors[1].load(Ordering::Acquire), 2);
+    store.close().expect("close");
+}
+
 // with room for every shard, a bring-back still brings one shard a call
 #[test]
 fn caches_come_back_one_shard_a_call() {
@@ -3917,6 +3953,7 @@ fn caches_come_back_one_shard_a_call() {
     let mut both = config(CAPACITY);
     both.columns.push(ColumnConfig { id: PLAIN, name: "plain".to_string(), index: ColumnIndex::Plain, least_rows: None, ..both.columns[0].clone() });
     let store = ReelStore::open(io.clone(), &both).expect("open");
+    grow_block_caches_whole(&store);
     assert!(reel::engine::reserve_job::give_back_caches(&store.state, usize::MAX) > 0);
     let absent = |report: reel_core::memory_report::MemoryReport| report.spot_absent_shards + report.block_absent_shards;
     let mut left = absent(store.memory_report());
@@ -5920,7 +5957,7 @@ fn a_pool_step_comes_before_an_arena_grow() {
     assert!(arena.is_short(), "the left-out segment stopped asking");
 }
 
-// probe: the index driven past the cap while the spot tables hold their first pages, so a rebalance lowers the spot ceiling, then
+// the index driven past the cap while the spot tables hold their first pages, so a rebalance lowers the spot ceiling, then
 // plain rows through seals. The spot index stays at or under the ceiling the rebalance left it
 #[test]
 fn spot_tables_stay_under_a_ceiling_a_rebalance_lowered() {
@@ -6008,5 +6045,61 @@ fn held_counts_the_spot_tables_as_they_double() {
     eprintln!("held: spot {} to {} KiB over {} doublings, held {} to {} KiB, the report's held {} KiB and heap total {} KiB", spot_first >> 10, spot_after >> 10, spot.doublings.load(Ordering::Relaxed), held_first >> 10, held_after >> 10, memory.memory_held.0 >> 10, memory.heap_total().0 >> 10);
     assert!(spot_after > spot_first + (1 << 20), "the spot tables grew by under a MiB");
     assert!(held_after.saturating_sub(held_first) >= spot_after - spot_first, "the spot tables brought in {} KiB and held rose by {} KiB", (spot_after - spot_first) >> 10, held_after.saturating_sub(held_first) >> 10);
+    store.close().expect("close");
+}
+
+// once the filter arena takes room from the caches, each block cache still spreads its blocks over shards in memory
+#[test]
+fn block_caches_keep_every_block_a_place_after_the_arena_takes_room() {
+    const PLAIN: ColumnId = ColumnId(2);
+    let io = SimulatedIo::new(Seed(57));
+    let mut config = config(RowCount(0));
+    reel::engine::engine_sizing::EXACT_INDEX_ROWS.with(|exact| exact.set(false));
+    config.columns[0].least_rows = None;
+    let mut plain = ColumnConfig::new(PLAIN, "plain", KeyShape::Variable { most: 64 });
+    plain.index = ColumnIndex::Plain;
+    config.columns.push(plain);
+    reel::engine::engine_sizing::TEST_INDEX_HEADROOM.with(|headroom| headroom.set(Some(SMALL_HEADROOM)));
+    let first = ReelStore::open(io.clone(), &config).expect("open");
+    for number in 0..KEYS / 4 {
+        first.put(COLUMN, &key(number), b"first").expect("put");
+    }
+    seal_all(&first, &io);
+    first.close().expect("close");
+    drop(first);
+    let store = ReelStore::open(io.clone(), &config).expect("open");
+    reel::engine::engine_sizing::TEST_INDEX_HEADROOM.with(|headroom| headroom.set(None));
+    let job = reel::engine::reserve_job::ReserveJob::new(Arc::clone(&store.state));
+    let spot = &store.state.spot;
+    let floors_before: Vec<usize> = (1..4).map(|place| store.state.cache_floors[place].load(Ordering::Acquire)).collect();
+    // the filter arena asks the caches for room, as the reserve job does when a segment's filters don't fit
+    // the filter arena asks the caches for room a little more each time, as the reserve job does when filters don't fit
+    let mut lost = 0;
+    let mut wanted = 8_u64 << 20;
+    while lost == 0 && wanted < 22 << 20 {
+        let room = reel::engine::rebalance::room_for_arena(&store.state, wanted);
+        let caches = [Some(&store.state.row_cache), Some(&store.state.filter_cache), store.state.complete_cache.as_ref()];
+        for (at, cache) in caches.into_iter().enumerate() {
+            let Some(cache) = cache else {
+                continue;
+            };
+            let place = at + 1;
+            let block = vec![7; 32];
+            let mut kept = 0;
+            for offset in 0..1_000_u32 {
+                let key = reel::segment::block_cache::BlockKey { segment: SegmentNumber(900_000 + wanted + u64::from(offset)), offset };
+                cache.insert(key, &block);
+                kept += u32::from(cache.with(key, <[u8]>::len).is_some());
+            }
+            let (ceiling, floor) = (store.state.cache_ceilings[place].load(Ordering::Acquire), store.state.cache_floors[place].load(Ordering::Acquire));
+            if kept < 1_000 {
+                eprintln!("probe arena asked {} KiB, got {} KiB: block cache {place}: {} shards, ceiling {}, floor {floor} (was {}), {} absent, kept {kept} of 1000 blocks just put in", wanted >> 10, room >> 10, cache.shard_count(), ceiling.min(cache.shard_count()), floors_before[at], cache.absent_shards());
+            }
+            lost += 1_000 - kept;
+        }
+        wanted += 256 << 10;
+    }
+    assert_eq!(lost, 0, "{lost} of the blocks just put in went to shards that are away once the arena took room");
+    let _ = (job, spot);
     store.close().expect("close");
 }

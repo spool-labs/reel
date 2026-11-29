@@ -292,3 +292,23 @@ fn a_sleeping_take_wakes_on_an_item_handed_back() {
 
 // rounds of a take asleep on the job when an item comes back
 const SLEEPING_TAKES: u32 = 50;
+
+// a buffer whose ends share pages with live neighbours goes back to the kernel and comes back, and the neighbours' bytes stay as
+// they were: the take-back brings the buffer's pages in without writing a byte outside it, on every OS
+#[test]
+fn a_buffer_taken_back_leaves_its_neighbours_bytes() {
+    let page = reel::region::page_bytes();
+    let mut memory = vec![0xAB_u8; page * 5];
+    let base = memory.as_mut_ptr();
+    // a page boundary inside the vec, with neighbour bytes on both sides of the buffer in the pages its ends share
+    let boundary = (base as usize).next_multiple_of(page) - base as usize;
+    let (start, length) = (boundary + 100, 2 * page);
+    // SAFETY: start and start + length lie inside the vec, which this test alone holds
+    let buffer = unsafe { base.add(start) };
+    let _given = reel::pool_room::give_back_buffer(buffer, length);
+    reel::pool_room::take_back_buffer(buffer, length);
+    memory[start..start + length].fill(1);
+    let before = &memory[boundary..start];
+    let after = &memory[start + length..(start + length).next_multiple_of(page).min(memory.len())];
+    assert!(before.iter().chain(after).all(|byte| *byte == 0xAB), "a take-back wrote into the bytes its buffer's pages share with neighbours");
+}

@@ -257,6 +257,11 @@ pub struct EngineState<Backend: Io> {
     /// The shards each whole cache may bring back, in whole_caches' order. A rebalance lowers one, and nothing raises it again
     /// before a reopen
     pub cache_ceilings: [AtomicUsize; 4],
+    /// The shards each block cache has grown to from its floor, in whole_caches' order, which the job doubles when a cache pushes
+    /// out blocks that were read. The spot index grows by its own tables and keeps no floor here
+    pub cache_floors: [AtomicUsize; 4],
+    /// Each cache's hot evictions the job saw at its last look
+    pub cache_hot_seen: [AtomicU64; 4],
     /// Times a rebalance moved room from the caches to a sorted index, since open
     pub rebalances: AtomicU64,
     /// Sorted indexes past their room that the open-time rule gives no more, since the caches are at their floor or the cap is
@@ -597,6 +602,16 @@ impl<Backend: Io> EngineState<Backend> {
     /// Read the memory the store holds now: the heap measured at open less what the caches, the compress shares and the jobs' own
     /// buffers have given back, every room's bytes in memory and the lists that grow with the segments. The ladder holds the store
     /// to its target by this, and the report gives it
+    /// Read the bytes the block caches' present shards hold in their mappings. The mappings sit outside the allocator, so a shard
+    /// given back leaves this count and no given count
+    pub fn block_caches_present(&self) -> u64 {
+        [Some(&self.row_cache), Some(&self.filter_cache), self.complete_cache.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|cache| cache.mapped_bytes().saturating_sub(cache.given_bytes()))
+            .sum()
+    }
+
     pub fn held_bytes(&self) -> u64 {
         let rooms: u64 = self.pool_rooms.iter().map(|room| room.committed() as u64).sum();
         let given = crate::engine::reserve_job::caches_given_back(self) + self.shares_given_bytes.load(Ordering::Acquire) + self.job_buffers_given.load(Ordering::Acquire);
@@ -996,7 +1011,7 @@ impl<Backend: Io> EngineState<Backend> {
             report.summary = ByteCount(report.summary.0 + hold(&volume.summary).heap_bytes().0 + buffer.0);
         }
         // the write index's key tables and the filter arena grow the same way, and count in their heaps too
-        report.list_committed = ByteCount(report.list_committed.0 + self.index.key_tables_in_memory() + self.filter_arena.ready_bytes() + self.spot.tables_in_memory());
+        report.list_committed = ByteCount(report.list_committed.0 + self.index.key_tables_in_memory() + self.filter_arena.ready_bytes() + self.spot.tables_in_memory() + self.record_cache.indexes_in_memory() + self.block_caches_present());
         let readers = self.record_readers.heap_bytes(RecordReader::heap_bytes);
         let footers = self.footer_readers.heap_bytes(FooterReader::heap_bytes);
         report.read_buffers = ByteCount(readers.0 + footers.0 + self.job_footer_readers.heap_bytes(FooterReader::heap_bytes).0);
@@ -1041,7 +1056,7 @@ impl<Backend: Io> EngineState<Backend> {
                 total += directory.spare_bytes().0;
             }
         }
-        total + self.volumes.iter().map(|volume| volume.table.lines_in_memory()).sum::<u64>() + self.index.key_tables_in_memory() + self.filter_arena.ready_bytes() + self.spot.tables_in_memory()
+        total + self.volumes.iter().map(|volume| volume.table.lines_in_memory()).sum::<u64>() + self.index.key_tables_in_memory() + self.filter_arena.ready_bytes() + self.spot.tables_in_memory() + self.record_cache.indexes_in_memory() + self.block_caches_present()
     }
 
     pub fn heap_bytes(&self) -> ByteCount {

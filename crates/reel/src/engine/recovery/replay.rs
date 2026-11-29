@@ -333,7 +333,9 @@ impl<Backend: Io> EngineState<Backend> {
         }
     }
 
-    /// Put one recovered row in the write index, and return false when it has no room
+    /// Put one recovered row in the write index, and return false when it has no room. A shard short of the row grows a step into
+    /// its plan and takes it again, on this thread, since an open or a view replays with no job running, so one key's versions fill
+    /// their shard to its plan before the replay gives up
     pub fn replay_row(
         &self,
         row: &RowEntry,
@@ -351,8 +353,10 @@ impl<Backend: Io> EngineState<Backend> {
             segment: target.segment,
             has_newer_sealed: target.volume.may_hide_under_sealed(row.place),
         };
-        if !self.index.insert(row.column, row.key, &write_row, None) {
-            return false;
+        while !self.index.insert(row.column, row.key, &write_row, None) {
+            if !self.index.grow_shard_for(row.column, row.key, write_row.slot) {
+                return false;
+            }
         }
         if row.kind == RowKind::RangeDelete {
             recovered.cover_rows += 1;

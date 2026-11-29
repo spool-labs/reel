@@ -180,6 +180,11 @@ impl<Backend: Io> ReserveJob<Backend> {
         let _grown = self.state.index.grow_key_tables();
         // spot tables reads filled past their doubling load double here, since a read never grows one on the caller's thread
         let _doubled = self.state.spot.double_full_tables();
+        // record cache indexes that filled with room left double here too, so a read never grows one
+        let _doubled = self.state.record_cache.double_full_indexes();
+        // a block cache whose floor grows brings its new shards in now, within what the target and the host leave
+        let room = self.state.memory_target.load(Ordering::Acquire).saturating_sub(self.held_bytes()).min(host_left(&self.state.io.host_memory()));
+        grow_block_floors(&self.state, room);
         if is_asked {
             for room in &self.state.index.rooms() {
                 let _given = room.release_spare();
@@ -441,7 +446,11 @@ impl<Backend: Io> ReserveJob<Backend> {
                 let room = if is_idle { room } else { room.saturating_sub(bring_back_shares(state, room)) };
                 // a cache or a share pressure took still away brings the next step on soon
                 let are_pressed_away = state.are_shares_given.load(Ordering::Acquire) && !is_idle;
-                let is_away = whole_caches(state).any(|cache| cache.absent_shards() > 0) || are_pressed_away;
+                // shards past a block cache's floor or a ceiling stay absent by plan, and only those under both are away
+                let is_away = whole_caches(state).enumerate().any(|(place, cache)| {
+                    let limit = cache.shard_count().min(state.cache_ceilings[place].load(Ordering::Acquire)).min(state.cache_floors[place].load(Ordering::Acquire));
+                    cache.absent_shards() > cache.shard_count() - limit
+                }) || are_pressed_away;
                 state.is_bringing_back.store(is_away, Ordering::Release);
                 for index in state.sorted.iter().flatten().filter(|index| index.mark().is_some()) {
                     let rows = RowCount(index.past_capacity().0 + index.entry_count().0);
@@ -593,8 +602,6 @@ pub trait WholeCache {
     fn shard_bytes(&self) -> usize;
     /// Count the shards
     fn shard_count(&self) -> usize;
-    /// Read the bytes the shards given back hold no more
-    fn given_bytes(&self) -> u64;
 }
 
 impl WholeCache for SpotIndex {
@@ -616,10 +623,6 @@ impl WholeCache for SpotIndex {
 
     fn shard_count(&self) -> usize {
         SpotIndex::shard_count(self)
-    }
-
-    fn given_bytes(&self) -> u64 {
-        SpotIndex::given_bytes(self)
     }
 }
 
@@ -643,10 +646,6 @@ impl WholeCache for BlockCache {
     fn shard_count(&self) -> usize {
         BlockCache::shard_count(self)
     }
-
-    fn given_bytes(&self) -> u64 {
-        BlockCache::given_bytes(self)
-    }
 }
 
 /// List the caches the ladder gives up whole, the spot index first
@@ -655,9 +654,10 @@ pub fn whole_caches<Backend: Io>(state: &EngineState<Backend>) -> impl Iterator<
     fixed.into_iter().chain(state.complete_cache.as_ref().map(|cache| cache as &dyn WholeCache))
 }
 
-/// Read the bytes the whole caches have given back, which the heap measured at open still counts
+/// Read the bytes the spot index has given back, which the heap measured at open still counts. The block caches map their slots
+/// outside the allocator and count their present shards with the lists
 pub fn caches_given_back<Backend: Io>(state: &EngineState<Backend>) -> u64 {
-    whole_caches(state).map(WholeCache::given_bytes).sum()
+    state.spot.given_bytes()
 }
 
 /// Give the free compress shares' pages back, after raising the flag that keeps every new large lz4 value off them, and return the
@@ -739,8 +739,8 @@ pub fn give_back_caches<Backend: Io>(state: &EngineState<Backend>, wanted: usize
 /// a step, so the job looks at pressure and the pools between fills, and the next step comes soon while one is still away
 pub fn bring_back_caches<Backend: Io>(state: &EngineState<Backend>, room: u64) -> u64 {
     for (place, cache) in whole_caches(state).enumerate() {
-        // a shard over the ceiling a rebalance set stays away until a reopen
-        let ceiling = cache.shard_count().min(state.cache_ceilings[place].load(Ordering::Acquire));
+        // a shard over the ceiling a rebalance set stays away until a reopen, and one over a block cache's floor until it grows
+        let ceiling = cache.shard_count().min(state.cache_ceilings[place].load(Ordering::Acquire)).min(state.cache_floors[place].load(Ordering::Acquire));
         if cache.absent_shards() <= cache.shard_count() - ceiling {
             continue;
         }
@@ -755,4 +755,44 @@ pub fn bring_back_caches<Backend: Io>(state: &EngineState<Backend>, room: u64) -
         }
     }
     0
+}
+
+
+/// Double each block cache's floor that pushed out blocks reads had used since the last look, up to its shards, and spread its
+/// blocks over the shards the floor holds. The shards past what is in memory come in one a step on bring_back_caches, under the
+/// ceiling a rebalance set and the room the host has
+pub fn grow_block_floors<Backend: Io>(state: &EngineState<Backend>, mut room: u64) {
+    let caches = [Some(&state.row_cache), Some(&state.filter_cache), state.complete_cache.as_ref()];
+    for (at, cache) in caches.into_iter().enumerate() {
+        let Some(cache) = cache else {
+            continue;
+        };
+        let place = at + 1;
+        // any block pushed out says the floor is full: a floor too small for the reads' spread never sees a hot one
+        let hot: u64 = cache.hot_evictions.iter().chain(&cache.cold_evictions).map(|count| count.load(Ordering::Relaxed)).sum();
+        // the count seen moves only once the floor grew, so a doubling the room held back comes on the next step
+        let seen = state.cache_hot_seen[place].load(Ordering::Acquire);
+        let floor = state.cache_floors[place].load(Ordering::Acquire);
+        if hot == seen || floor >= cache.shard_count() {
+            continue;
+        }
+        let ceiling = state.cache_ceilings[place].load(Ordering::Acquire);
+        let shard_bytes = cache.shard_bytes() as u64;
+        let mut grown = floor;
+        // a doubling takes the shards the room holds, and a floor keeps what came in
+        for shard in floor..(floor * 2).min(cache.shard_count()).min(ceiling) {
+            if shard_bytes > room {
+                break;
+            }
+            if cache.bring_back_shard(shard) {
+                room -= shard_bytes;
+            }
+            grown = shard + 1;
+        }
+        if grown > floor {
+            state.cache_floors[place].store(grown, Ordering::Release);
+            state.cache_hot_seen[place].store(hot, Ordering::Release);
+            cache.set_live_shards(grown);
+        }
+    }
 }

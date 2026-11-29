@@ -6,8 +6,9 @@ use std::sync::{RwLock, RwLockReadGuard};
 use reel_core::units::ByteCount;
 
 use crate::engine::caller_activity::CallerCounts;
-use crate::pool::touched_filled;
-use crate::pool_room::{give_back_buffer, take_back_buffer, whole_pages};
+use crate::pool::ask_huge_pages;
+use crate::pool_room::{give_back_buffer, map_room, populate, take_back_buffer, unmap_room};
+use crate::region::page_bytes;
 use crate::guard::Shards;
 use crate::segment::segment_tail::SegmentNumber;
 
@@ -37,12 +38,72 @@ pub struct BlockKey {
     pub offset: u32,
 }
 
+/// One of a shard's arrays, a page-bound part of its cache's mapping that only the shard's lock reaches
+#[derive(Debug)]
+pub struct SlotArray<Item> {
+    start: std::ptr::NonNull<Item>,
+    length: usize,
+}
+
+// SAFETY: the array is a part of a mapping its cache owns for its life, reached through the shard's lock alone
+unsafe impl<Item: Send> Send for SlotArray<Item> {}
+// SAFETY: as for Send, a shared shard hands out only shared slices of the array
+unsafe impl<Item: Sync> Sync for SlotArray<Item> {}
+
+impl<Item> std::ops::Deref for SlotArray<Item> {
+    type Target = [Item];
+    fn deref(&self) -> &[Item] {
+        // SAFETY: the array lies inside the mapping, which lives as long as the cache, and its pages are in when it is read
+        unsafe { std::slice::from_raw_parts(self.start.as_ptr(), self.length) }
+    }
+}
+
+impl<Item> std::ops::DerefMut for SlotArray<Item> {
+    fn deref_mut(&mut self) -> &mut [Item] {
+        // SAFETY: as for deref, and the shard's write lock makes the borrow unique
+        unsafe { std::slice::from_raw_parts_mut(self.start.as_ptr(), self.length) }
+    }
+}
+
+impl<Item> SlotArray<Item> {
+    /// Read the bytes the array takes in its mapping, whole pages, which no other array shares
+    pub fn mapped_bytes(&self) -> usize {
+        (self.length * size_of::<Item>()).next_multiple_of(page_bytes())
+    }
+
+    /// Read the array's first byte
+    fn base(&self) -> *mut u8 {
+        self.start.as_ptr().cast()
+    }
+}
+
+/// A cache's slots in one mapping of their own, outside the allocator, each shard's arrays on page bounds, so a shard comes in and
+/// goes back by whole pages of its own
+#[derive(Debug)]
+struct CacheMap {
+    base: std::ptr::NonNull<u8>,
+    bytes: usize,
+}
+
+// SAFETY: the mapping is the cache's alone, and its shards reach their parts through their locks
+unsafe impl Send for CacheMap {}
+// SAFETY: as for Send
+unsafe impl Sync for CacheMap {}
+
+impl Drop for CacheMap {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            unmap_room(self.base.as_ptr(), self.bytes);
+        }
+    }
+}
+
 /// One shard's slots
 #[derive(Debug)]
 pub struct CacheShard {
-    keys: Vec<BlockKey>,
-    lengths: Vec<u32>,
-    bytes: Vec<u8>,
+    keys: SlotArray<BlockKey>,
+    lengths: SlotArray<u32>,
+    bytes: SlotArray<u8>,
     /// Cleared while the reserve job has the shard's pages given back. An absent shard holds no block and keeps none
     is_present: bool,
 }
@@ -70,46 +131,90 @@ pub struct BlockCache {
     pub misses: CallerCounts,
     /// Each shard's inserts that pushed out a block read since the clock last swept its bucket, so a larger shard would have kept it
     pub hot_evictions: Vec<AtomicU64>,
+    /// Each shard's inserts that pushed out a block no read had used since the clock last swept its bucket. A floor too small for
+    /// the reads' spread pushes every block out before its next read, so these are all it counts
+    pub cold_evictions: Vec<AtomicU64>,
+    /// The slots' mapping, which drops after the shards that point into it
+    map: CacheMap,
 }
 
 impl BlockCache {
-    /// Allocate and touch slots that fill a share of the budget
-    pub fn new(share: ByteCount, slot_bytes: usize) -> Self {
+    /// Map and bring in slots that fill a share of the budget
+    pub fn new(share: ByteCount, slot_bytes: usize) -> std::io::Result<Self> {
+        Self::with_floor(share, slot_bytes, usize::MAX)
+    }
+
+    /// Map slots that fill a share of the budget, bringing the first shards in and leaving the rest absent with no page in memory,
+    /// as shards given back are. The job brings the absent ones in as reads ask for more
+    pub fn with_floor(share: ByteCount, slot_bytes: usize, first_shards: usize) -> std::io::Result<Self> {
         let fits = share.0 as usize / (slot_bytes * CACHE_WAYS * LEAST_SHARD_BUCKETS);
         let shard_count = (1_usize << fits.max(1).ilog2()).clamp(CACHE_SHARDS, MOST_CACHE_SHARDS);
         let per_shard = share.0 as usize / shard_count;
-        let buckets = (per_shard / (slot_bytes * CACHE_WAYS)).max(1);
+        // a slot takes its key and length beside its bytes, and each of a shard's three arrays rounds up to a page in the mapping,
+        // so the slots leave that room inside the share
+        let slot_cost = slot_bytes + size_of::<BlockKey>() + size_of::<u32>();
+        let buckets = (per_shard.saturating_sub(3 * page_bytes()) / (slot_cost * CACHE_WAYS)).max(1);
         let slots = buckets * CACHE_WAYS;
 
+        let first = first_shards.clamp(1, shard_count);
+        let page = page_bytes();
+        let (keys_bytes, lengths_bytes, data_bytes) =
+            ((slots * size_of::<BlockKey>()).next_multiple_of(page), (slots * size_of::<u32>()).next_multiple_of(page), (slots * slot_bytes).next_multiple_of(page));
+        let stride = keys_bytes + lengths_bytes + data_bytes;
+        let map = CacheMap { base: map_room(stride * shard_count)?, bytes: stride * shard_count };
         let mut shards = Vec::with_capacity(shard_count);
         let mut touched = Vec::with_capacity(shard_count);
-        for _shard in 0..shard_count {
-            shards.push(RwLock::new(CacheShard {
-                keys: touched_filled(slots, NO_BLOCK),
-                lengths: touched_filled(slots, 0),
-                bytes: touched_filled(slots * slot_bytes, 1),
-                is_present: true,
-            }));
+        let mut given = 0;
+        for shard in 0..shard_count {
+            // SAFETY: each shard's part lies inside the mapping, which holds every shard's stride
+            let at = |offset: usize| unsafe { map.base.add(shard * stride + offset) };
+            let mut slots_of = CacheShard {
+                keys: SlotArray { start: at(0).cast(), length: slots },
+                lengths: SlotArray { start: at(keys_bytes).cast(), length: slots },
+                bytes: SlotArray { start: at(keys_bytes + lengths_bytes), length: slots * slot_bytes },
+                is_present: shard < first,
+            };
+            // a large shard's random reads miss the TLB less on huge pages, and the advice stays through a give-back
+            ask_huge_pages(slots_of.keys.start.as_ptr(), slots);
+            ask_huge_pages(slots_of.bytes.base(), slots * slot_bytes);
+            if shard < first {
+                // the open brings the floor's shards in and writes them, so no call faults on them
+                populate(at(0).as_ptr(), stride, page)?;
+                slots_of.keys.fill(NO_BLOCK);
+                slots_of.lengths.fill(0);
+                slots_of.bytes.fill(1);
+            } else {
+                // a shard past the floor holds no page until it comes in, and counts as given back
+                given += shard_pages(&slots_of);
+            }
+            shards.push(RwLock::new(slots_of));
             let mut bits = Vec::with_capacity(slots);
             for _slot in 0..slots {
                 bits.push(AtomicU64::new(0));
             }
             touched.push(bits);
         }
-        Self {
+        Ok(Self {
             shards: Shards(shards),
             touched,
             skipped: AtomicU64::new(0),
-            absent: AtomicUsize::new(0),
-            present: (0..shard_count).map(|_shard| AtomicBool::new(true)).collect(),
-            given: AtomicU64::new(0),
+            absent: AtomicUsize::new(shard_count - first),
+            present: (0..shard_count).map(|shard| AtomicBool::new(shard < first)).collect(),
+            given: AtomicU64::new(given as u64),
             slot_bytes,
             buckets,
-            live_shards: AtomicUsize::new(shard_count),
+            live_shards: AtomicUsize::new(first),
             hits: CallerCounts::default(),
             misses: CallerCounts::default(),
             hot_evictions: (0..shard_count).map(|_shard| AtomicU64::new(0)).collect(),
-        }
+            cold_evictions: (0..shard_count).map(|_shard| AtomicU64::new(0)).collect(),
+            map,
+        })
+    }
+
+    /// Read the bytes the slots' mapping holds, every shard's, in memory or given back
+    pub fn mapped_bytes(&self) -> u64 {
+        self.map.bytes as u64
     }
 
     /// Count the inserts that found their shard locked
@@ -137,8 +242,7 @@ impl BlockCache {
         let mut total = 0;
         for shard in 0..self.shards.len() {
             let guard = self.shards.read(shard);
-            total += guard.bytes.capacity() + guard.keys.capacity() * size_of::<BlockKey>();
-            total += guard.lengths.capacity() * size_of::<u32>();
+            total += guard.bytes.mapped_bytes() + guard.keys.mapped_bytes() + guard.lengths.mapped_bytes();
             total += self.touched[shard].capacity() * size_of::<AtomicU64>();
         }
         ByteCount((total as u64).saturating_sub(self.given_bytes()))
@@ -252,18 +356,18 @@ impl BlockCache {
 
     /// Give one shard's pages back to the kernel, and return the bytes given. Its blocks read as missing until it comes back
     pub fn give_back_shard(&self, shard: usize) -> usize {
-        // a shard whose blocks fill no whole page gives nothing, and stays
         let mut guard = self.shards.write(shard);
-        let bytes = guard.bytes.len();
-        if !guard.is_present || whole_pages(guard.bytes.as_mut_ptr(), bytes).is_none() {
+        if !guard.is_present {
             return 0;
         }
         // a reader that loads the flag false misses with no lock taken
         self.present[shard].store(false, Ordering::Release);
         guard.is_present = false;
         self.absent.fetch_add(1, Ordering::AcqRel);
-        let (keys, lengths) = (guard.keys.len() * size_of::<BlockKey>(), guard.lengths.len() * size_of::<u32>());
-        let given = give_back_buffer(guard.keys.as_mut_ptr().cast(), keys) + give_back_buffer(guard.lengths.as_mut_ptr().cast(), lengths) + give_back_buffer(guard.bytes.as_mut_ptr(), bytes);
+        // each array is whole pages of the shard's own, so all of it goes
+        let given = give_back_buffer(guard.keys.base(), guard.keys.mapped_bytes())
+            + give_back_buffer(guard.lengths.base(), guard.lengths.mapped_bytes())
+            + give_back_buffer(guard.bytes.base(), guard.bytes.mapped_bytes());
         self.given.fetch_add(given as u64, Ordering::AcqRel);
         given
     }
@@ -275,18 +379,16 @@ impl BlockCache {
         if guard.is_present {
             return false;
         }
-        let (keys, lengths, bytes) = (guard.keys.len() * size_of::<BlockKey>(), guard.lengths.len() * size_of::<u32>(), guard.bytes.len());
-        take_back_buffer(guard.keys.as_mut_ptr().cast(), keys);
-        take_back_buffer(guard.lengths.as_mut_ptr().cast(), lengths);
-        take_back_buffer(guard.bytes.as_mut_ptr(), bytes);
+        take_back_buffer(guard.keys.base(), guard.keys.mapped_bytes());
+        take_back_buffer(guard.lengths.base(), guard.lengths.mapped_bytes());
+        take_back_buffer(guard.bytes.base(), guard.bytes.mapped_bytes());
         guard.keys.fill(NO_BLOCK);
         guard.lengths.fill(0);
         guard.bytes.fill(1);
         for bit in &self.touched[shard] {
             bit.store(0, Ordering::Relaxed);
         }
-        let pages = |start: *mut u8, length: usize| whole_pages(start, length).map_or(0, |(_first, whole)| whole);
-        let given = pages(guard.keys.as_mut_ptr().cast(), keys) + pages(guard.lengths.as_mut_ptr().cast(), lengths) + pages(guard.bytes.as_mut_ptr(), bytes);
+        let given = shard_pages(&guard);
         self.given.fetch_sub(given as u64, Ordering::AcqRel);
         guard.is_present = true;
         self.present[shard].store(true, Ordering::Release);
@@ -306,8 +408,7 @@ impl BlockCache {
 
     /// Read the bytes one shard's slots take
     pub fn shard_bytes(&self) -> usize {
-        let guard = self.shards.read(0);
-        guard.keys.len() * size_of::<BlockKey>() + guard.lengths.len() * size_of::<u32>() + guard.bytes.len()
+        shard_pages(&self.shards.read(0))
     }
 
     /// Count the shards
@@ -324,6 +425,7 @@ impl BlockCache {
         }
         for slot in first..first + CACHE_WAYS {
             if self.touched[shard][slot].load(Ordering::Relaxed) == 0 {
+                self.cold_evictions[shard].fetch_add(1, Ordering::Relaxed);
                 return slot;
             }
         }
@@ -333,4 +435,9 @@ impl BlockCache {
         self.hot_evictions[shard].fetch_add(1, Ordering::Relaxed);
         first
     }
+}
+
+/// Count the bytes of whole pages a shard's slots take, which a give-back hands the kernel and a bring-back takes in again
+fn shard_pages(shard: &CacheShard) -> usize {
+    shard.keys.mapped_bytes() + shard.lengths.mapped_bytes() + shard.bytes.mapped_bytes()
 }

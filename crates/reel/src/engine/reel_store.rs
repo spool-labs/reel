@@ -1080,7 +1080,10 @@ pub fn start_jobs<Backend: Io>(state: &Arc<EngineState<Backend>>) -> Result<(), 
     // the heap and stacks outside the rooms barely move after open, so the ladder counts them once beside the rooms it can shrink
     let report = state.memory_report();
     // the pools and the growing lists count apart, by what they hold whenever held is read
-    state.fixed_heap.store((report.heap_total().0 + report.thread_stacks.0).saturating_sub(report.pool_committed.0 + report.list_committed.0), Ordering::Release);
+    // a cache's heap leaves out the shards it holds away, which held takes off again, so the fixed part counts them back in: a
+    // block cache's shards past its floor start away
+    let away = crate::engine::reserve_job::caches_given_back(state);
+    state.fixed_heap.store((report.heap_total().0 + report.thread_stacks.0 + away).saturating_sub(report.pool_committed.0 + report.list_committed.0), Ordering::Release);
     // the store learns of memory pressure the best way the host offers: a trigger the kernel fires, else a read of the group's
     // pressure each step, else the host's free memory
     let engine = Arc::downgrade(state);
@@ -1566,7 +1569,11 @@ pub fn build_state<Backend: Io>(inputs: OpenInputs<'_, Backend>) -> Result<Engin
     let sizing = sizing.for_set_segments(set_rows, config.volumes.len() as u64);
     // a reader holds the open rows its listing found with room past them, at every open and refresh
     let open_rows = RowCount(scan.scanned.iter().map(|scanned| scanned.scan.row_count.0).sum());
+    // a reader's pools keep the writer's plan as room to grow into, and start at what its open rows need
+    let plan_shard = sizing.shard;
     let sizing = &if sizing.is_read_only { sizing.for_open_rows(open_rows) } else { sizing };
+    // the open counts are touched whole when built, and fewer buckets only cost a scan a descent, so a view's follow its open rows
+    let plan_shard = crate::index::write_shard::ShardSizing { buckets: sizing.shard.buckets, ..plan_shard };
     let first_place = superblock.place_limit.0.saturating_sub(PLACE_RUN);
     let places = Arc::new(PlaceCount::new(WritePlace(first_place), superblock.place_limit));
     let volume_share = sizing.table_share.0 / config.volumes.len().max(1) as u64;
@@ -1698,9 +1705,14 @@ pub fn build_state<Backend: Io>(inputs: OpenInputs<'_, Backend>) -> Result<Engin
     // the slabs start with room for twice the open rows on disk and at least an eighth of their share, and grow from there. A
     // reader runs no reserve job, so its slabs start whole
     let first_pages = if sizing.is_read_only { sizing.shard.pages } else { shard_for_rows(open_rows.0.saturating_mul(2), sizing.shard.open_slots).pages.min(sizing.shard.pages) };
-    let index = WriteIndex::new(&sizing.shard, first_pages)?;
-    // a reader runs no reserve job, so its cache starts whole too
-    let record_cache = if sizing.is_read_only { RecordCache::new(record_share, cache_mean)? } else { RecordCache::fresh(record_share, cache_mean, ByteCount(past_budget(config, record_share.0)))? };
+    let index = WriteIndex::new(if sizing.is_read_only { &plan_shard } else { &sizing.shard }, first_pages)?;
+    // a reader runs no reserve job, so its cache starts whole, at the least a cache holds: a view is short-lived and reads a key a
+    // few times at most
+    let record_cache = if sizing.is_read_only {
+        RecordCache::new(ByteCount(RecordCache::least_bytes()), cache_mean)?
+    } else {
+        RecordCache::fresh(record_share, cache_mean, ByteCount(past_budget(config, record_share.0)))?
+    };
     // the write index first, then each volume's summary and the buffer its saves copy it through
     let mut pool_rooms = index.rooms();
     for volume in &volumes {
@@ -1723,11 +1735,11 @@ pub fn build_state<Backend: Io>(inputs: OpenInputs<'_, Backend>) -> Result<Engin
         places,
         index,
         spot: SpotIndex::new(sizing.spot_share, spot_keys)?,
-        filter_cache: BlockCache::new(ByteCount(split.filter_cache), FILTER_SLOT_BYTES),
+        filter_cache: BlockCache::with_floor(ByteCount(split.filter_cache), FILTER_SLOT_BYTES, FIRST_BLOCK_SHARDS)?,
         filter_arena: FilterArena::new(arena_ceiling, arena_floor, planned.iter().map(|table| table.segments_per_shard * TABLE_SHARDS).sum())?.planned(arena_share),
-        row_cache: BlockCache::new(row_share, ROW_BLOCK_BYTES),
+        row_cache: BlockCache::with_floor(row_share, ROW_BLOCK_BYTES, FIRST_BLOCK_SHARDS)?,
         record_cache,
-        complete_cache: is_complete.then(|| BlockCache::new(complete_share, COMPLETE_BLOCK_BYTES)),
+        complete_cache: is_complete.then(|| BlockCache::with_floor(complete_share, COMPLETE_BLOCK_BYTES, FIRST_BLOCK_SHARDS)).transpose()?,
         complete_line_bytes: ByteCount(complete_lines(config) * size_of::<BlockEntry>() as u64),
         queues,
         spare_groups,
@@ -1825,6 +1837,8 @@ pub fn build_state<Backend: Io>(inputs: OpenInputs<'_, Backend>) -> Result<Engin
         cache_shards_given: AtomicU64::new(0),
         rebalance_plan: None,
         cache_ceilings: std::array::from_fn(|_cache| AtomicUsize::new(usize::MAX)),
+        cache_floors: std::array::from_fn(|cache| AtomicUsize::new(if cache == 0 { usize::MAX } else { FIRST_BLOCK_SHARDS })),
+        cache_hot_seen: std::array::from_fn(|_cache| AtomicU64::new(0)),
         rebalances: AtomicU64::new(0),
         indexes_at_cap: AtomicU64::new(0),
         sorted_drop_lock: Mutex::new(()),
@@ -2251,6 +2265,12 @@ pub fn size_sorted_indexes(
     (shared, sizes, plan)
 }
 
+/// The shards a block cache opens with, from which the job doubles it as reads push out blocks they read
+pub const FIRST_BLOCK_SHARDS: usize = 1;
+
+/// A view's sorted index holds its rows on disk and this part of them past it
+pub const VIEW_ROWS_MARGIN: u64 = 8;
+
 /// Allocate and touch each sorted column's index at the rows open sized it for
 pub fn sorted_indexes(config: &StoreConfig, sizes: &[Option<SortedSize>], is_read_only: bool) -> Result<Vec<Option<SortedKeys>>, Error> {
     let mut indexes: Vec<Option<SortedKeys>> = (0..MAX_COLUMNS).map(|_column| None).collect();
@@ -2264,14 +2284,16 @@ pub fn sorted_indexes(config: &StoreConfig, sizes: &[Option<SortedSize>], is_rea
         .iter()
         .map(|(column, size)| if column.least_value.is_some_and(|least| least.0 as usize > MOST_HELD_VALUE) { 0 } else { size.value_pages })
         .collect();
-    // the pool fills as reads hold values, so it starts at an eighth of its pages, and a reader runs no reserve job and starts whole
-    let first = if is_read_only { pages } else { 0 };
-    let most = if is_read_only { pages } else { past_budget(config, u64::from(pages)).min(u64::from(u32::MAX - 1)) as u32 };
+    // the pool fills as reads hold values and grows on the job. A reader runs no job, and a view is short-lived, so it holds none
+    let first = 0;
+    let most = if is_read_only { 0 } else { past_budget(config, u64::from(pages)).min(u64::from(u32::MAX - 1)) as u32 };
     let pool = Arc::new(ValuePages::growing(pages, &floors, first, most)?);
     for (sharer, (column, size)) in sized.into_iter().enumerate() {
-        // a reader runs no reserve job, so its index starts whole
-        let first_rows = if is_read_only { size.rows } else { size.disk_rows };
-        let most_rows = if is_read_only { size.rows } else { RowCount(past_budget(config, size.rows.0)) };
+        // a reader runs no reserve job and takes no new sorted rows, its open ones going to the write index, so its index holds the
+        // rows on disk with an eighth past them, within what open granted, and a fill past that marks it as a full one does
+        let view_rows = RowCount(size.rows.0.min(size.disk_rows.0 + size.disk_rows.0 / VIEW_ROWS_MARGIN + 1));
+        let first_rows = if is_read_only { view_rows } else { size.disk_rows };
+        let most_rows = if is_read_only { view_rows } else { RowCount(past_budget(config, size.rows.0)) };
         // a writer's index reserves address space for as many rows as all of max_memory holds, so it grows past its plan as the
         // data does. A reader's starts whole and stays, and a sim's exact index keeps the rows it declared so it fills and marks
         let is_fixed = is_read_only || crate::engine::engine_sizing::is_index_exact();

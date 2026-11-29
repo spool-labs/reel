@@ -1617,6 +1617,27 @@ fn open_rows(store: &Store) -> Vec<(u64, u64)> {
     hold(&store.state.volumes[0].claims).open.iter().map(|open| (open.number.0, open.row_count.0)).collect()
 }
 
+// a reopen onto an open segment of one key's many versions, all in one write index shard, grows that shard into its plan as it
+// replays, so the segment goes on open as it stood and nothing is copied out
+#[test]
+fn a_reopen_keeps_an_open_segment_of_one_keys_versions() {
+    let io = SimulatedIo::new(Seed(4_106));
+    let store = open(&io);
+    for version in 0..KEY_VERSIONS {
+        store.put(COLUMN, b"cursor", &version.to_le_bytes()).expect("put");
+    }
+    let before = open_rows(&store);
+    store.close().expect("close");
+    drop(store);
+    let store = open(&io);
+    assert_eq!(open_rows(&store), before, "the reopen copied the open segment out");
+    assert_eq!(read(&store, b"cursor"), Some((KEY_VERSIONS - 1).to_le_bytes().to_vec()));
+    store.close().expect("close");
+}
+
+// versions of one key an open segment holds past what one shard of a reopen sized for them spread over every shard takes
+const KEY_VERSIONS: u64 = 20_000;
+
 // a clean close leaves the open segment as it stood, and the reopen fills it on from where it stopped with nothing copied
 #[test]
 fn reopen_keeps_the_open_segment() {

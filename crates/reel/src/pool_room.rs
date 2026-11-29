@@ -1065,10 +1065,35 @@ pub fn give_back_buffer(start: *mut u8, bytes: usize) -> usize {
     length
 }
 
-/// Ready the whole pages of a buffer given back for use, before the caller fills them again
+/// Ready the whole pages of a buffer given back for use and bring them in, counted as a populate, so the caller's fill after takes
+/// no fault: a cache's shard comes back on the job's thread, which faults only in its own populates
 pub fn take_back_buffer(start: *mut u8, bytes: usize) {
-    if let Some((first, length)) = whole_pages(start, bytes) {
+    let page = crate::region::page_bytes();
+    let whole = whole_pages(start, bytes);
+    if let Some((first, length)) = whole {
         take_pages_back(first, length);
+    }
+    if bytes == 0 {
+        return;
+    }
+    // on Linux the pages the buffer's ends share with its neighbours come in too, since a fill writes them. The kernel's populate
+    // leaves every byte as it was, so a neighbour's part of them is untouched
+    #[cfg(target_os = "linux")]
+    {
+        let begin = start as usize / page * page;
+        let end = (start as usize + bytes).next_multiple_of(page);
+        let _in_flight = MapInFlight::enter();
+        let faults_before = thread_faults();
+        // SAFETY: the range covers the buffer's own pages and the ends it shares, all mapped, and the advice only faults them in
+        let answer = unsafe { libc::madvise(start.wrapping_sub(start as usize - begin).cast(), end - begin, crate::region::MADV_POPULATE_WRITE) };
+        note_populate(thread_faults().saturating_sub(faults_before));
+        if answer == 0 {
+            return;
+        }
+    }
+    // elsewhere, or on a kernel without the advice, the populate writes each page it brings in, so it takes the whole pages alone
+    if let Some((first, length)) = whole {
+        let _populated = populate(first, length, page);
     }
 }
 

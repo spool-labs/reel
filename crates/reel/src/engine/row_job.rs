@@ -115,6 +115,10 @@ impl<Backend: Io> RowJob<Backend> {
                 let aged_due = segment.delete_seen.map(|seen| Nanoseconds(seen.0 + DELETE_SEAL_AFTER.0));
                 let due = aged_due.map_or(quiet_due, |aged| aged.min(quiet_due));
                 if now.0 >= due.0 {
+                    // only a seal the quiet waited out counts as idle: a delete's age can seal under a trickle of writes
+                    if now.0 >= quiet_due.0 {
+                        volume.idle_seals.fetch_add(1, Ordering::Relaxed);
+                    }
                     self.state.seal_at(&mut claims, volume, index);
                 } else {
                     deadline = Some(deadline.map_or(due, |soonest| soonest.min(due)));

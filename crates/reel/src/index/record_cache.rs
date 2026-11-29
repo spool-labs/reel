@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use reel_core::units::{ByteCount, FileOffset};
 
 use crate::engine::caller_activity::CallerCounts;
+use crate::growing_list::GrowingList;
 use crate::guard::hold;
-use crate::pool::touched_filled;
 use crate::pool_room::PoolRoom;
 use crate::segment::segment_tail::SegmentNumber;
 
@@ -41,6 +41,8 @@ pub const NO_RECORD: u64 = u64::MAX;
 pub const PROMOTE_PART: u64 = 4;
 /// The smallest arena a shard gets, so a tiny budget still holds a few small values
 pub const LEAST_SHARD_BYTES: usize = 4 * 1024;
+/// A growing shard's index starts at this part of the slots its share plans, and doubles on the job as values fill it
+pub const FIRST_INDEX_PART: usize = 8;
 
 /// Where one cached value sits
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -69,9 +71,14 @@ pub struct CacheShard {
     is_wrapped: bool,
     head: u64,
     tail: u64,
-    slots: Vec<CacheEntry>,
+    slots: GrowingList<CacheEntry>,
     used: usize,
-    seen: Vec<u8>,
+    seen: GrowingList<u8>,
+    /// The slots and counts the share plans, which the index doubles up to
+    most_slots: usize,
+    most_seen: usize,
+    /// Set when the index filled with room left to double, until the job doubles it
+    wants_index: bool,
 }
 
 /// What a cache read found
@@ -140,6 +147,9 @@ impl CacheShard {
         // the arena may grow past its budget share to what max_memory allows, and the index and counts stay sized from the budget
         let arena = arena + most_bytes.saturating_sub(bytes);
         let room = PoolRoom::reserve(ByteCount(arena as u64), ByteCount(if is_whole { arena as u64 } else { 0 }))?;
+        // a whole shard plans its index whole, and a growing one starts at a part of it, as its arena starts at a step
+        let part = if is_whole { 1 } else { FIRST_INDEX_PART };
+        let (first_slots, first_seen) = ((slots / part).max(16), (seen / part).max(LEAST_SEEN_COUNTS).min(seen));
         let mut shard = Self {
             room: Arc::new(room),
             share: arena,
@@ -147,9 +157,12 @@ impl CacheShard {
             is_wrapped: false,
             head: 0,
             tail: 0,
-            slots: touched_filled(slots, CacheEntry::empty()),
+            slots: filled_list(slots, first_slots, CacheEntry::empty())?,
             used: 0,
-            seen: touched_filled(seen, 0),
+            seen: filled_list(seen, first_seen, 0)?,
+            most_slots: slots,
+            most_seen: seen,
+            wants_index: false,
         };
         shard.follow_room();
         Ok(shard)
@@ -198,7 +211,7 @@ impl CacheShard {
 
     /// Read the heap the shard holds: the arena in memory, the index and the counts
     pub fn heap_bytes(&self) -> usize {
-        self.room.committed().min(self.room.reserved()) + self.slots.len() * size_of::<CacheEntry>() + self.seen.len()
+        self.room.committed().min(self.room.reserved()) + self.slots.ready_bytes() + self.seen.ready_bytes()
     }
 
     /// Find a record's index slot
@@ -290,6 +303,11 @@ impl CacheShard {
         }
         let is_index_full = self.used * 4 >= self.slots.len() * 3;
         let is_arena_full = self.head + need as u64 > self.capacity as u64;
+        // an index that can double takes nothing in until the job doubles it, as an arena that can grow waits for its step
+        if !self.is_wrapped && is_index_full && self.slots.len() < self.most_slots {
+            self.wants_index = true;
+            return false;
+        }
         if !self.is_wrapped && (is_arena_full || is_index_full) {
             if is_arena_full && !is_index_full && self.can_grow() {
                 return false;
@@ -395,6 +413,29 @@ impl CacheShard {
             return;
         }
         self.append(segment, offset, key, value);
+    }
+
+    /// Double the index and its counts, and start the log over in the arena it holds, so every slot points at nothing. Say whether
+    /// it doubled, which it can't past the share's plan or when the pages won't come in
+    pub fn double_index(&mut self) -> bool {
+        self.wants_index = false;
+        let slots = (self.slots.len() * 2).min(self.most_slots);
+        let seen = (self.seen.len() * 2).min(self.most_seen);
+        if slots <= self.slots.len() || self.slots.make_ready(slots).is_err() || self.seen.make_ready(seen).is_err() {
+            return false;
+        }
+        let (added_slots, added_seen) = (slots - self.slots.len(), seen - self.seen.len());
+        let is_grown = self.slots.extend_from(std::iter::repeat_n(CacheEntry::empty(), added_slots)) && self.seen.extend_from(std::iter::repeat_n(0, added_seen));
+        self.seen.fill(0);
+        // the values the slots led to are dropped with them: a record comes in again on its next second miss
+        let capacity = self.capacity;
+        self.start_over(capacity);
+        is_grown
+    }
+
+    /// Check the index filled with room left to double
+    pub fn wants_index(&self) -> bool {
+        self.wants_index
     }
 
     /// Count the values the shard holds
@@ -528,7 +569,7 @@ impl RecordCache {
     pub fn share_bytes(&self) -> ByteCount {
         let shards = self.shards.iter().map(|shard| {
             let shard = hold(shard);
-            shard.share + shard.slots.len() * size_of::<CacheEntry>() + shard.seen.len()
+            shard.share + shard.most_slots * size_of::<CacheEntry>() + shard.most_seen
         });
         ByteCount(shards.sum::<usize>() as u64)
     }
@@ -587,6 +628,27 @@ impl RecordCache {
         ByteCount(self.shards.iter().map(|shard| hold(shard).heap_bytes()).sum::<usize>() as u64)
     }
 
+    /// Read the bytes the shards' indexes and counts hold in memory, which grow as they double. The store's held count reads this
+    /// each time, as it does the key tables' and the spot tables'
+    pub fn indexes_in_memory(&self) -> u64 {
+        self.shards.iter().map(|shard| {
+            let held = hold(shard);
+            (held.slots.ready_bytes() + held.seen.ready_bytes()) as u64
+        }).sum()
+    }
+
+    /// Double every shard's index that filled with room left, one shard's lock at a time, on the job's thread. Say whether one did
+    pub fn double_full_indexes(&self) -> bool {
+        let mut is_doubled = false;
+        for shard in &self.shards {
+            let mut held = hold(shard);
+            if held.wants_index() {
+                is_doubled |= held.double_index();
+            }
+        }
+        is_doubled
+    }
+
     /// Count the index slots every shard planned, which shows the layout its mean gave
     pub fn index_slots(&self) -> usize {
         self.shards.iter().map(|shard| hold(shard).slots.len()).sum()
@@ -596,4 +658,12 @@ impl RecordCache {
     pub fn value_count(&self) -> usize {
         self.shards.iter().map(|shard| hold(shard).value_count()).sum()
     }
+}
+
+/// Reserve a list for this many items and bring the first ones in, each set to a value
+fn filled_list<Item: Copy>(most: usize, first: usize, item: Item) -> Result<GrowingList<Item>> {
+    let mut list = GrowingList::reserved_exact(most)?;
+    list.make_ready(first)?;
+    let _filled = list.extend_from(std::iter::repeat_n(item, first.min(most)));
+    Ok(list)
 }

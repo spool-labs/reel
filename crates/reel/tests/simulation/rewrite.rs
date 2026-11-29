@@ -5323,6 +5323,7 @@ fn a_reopen_commits_lines_for_its_segments() {
     let fixed = |store: &Store| {
         let memory = store.memory_report();
         memory.memory_held.0 - memory.pool_committed.0 - memory.list_committed.0 + memory.compress_given_back.0 + memory.job_buffers_given.0
+            + reel::engine::reserve_job::caches_given_back(&store.state)
     };
     let grown = store.memory_report();
     assert_eq!(fixed(&store), store.state.fixed_heap.load(Ordering::Acquire), "held left the lists out");

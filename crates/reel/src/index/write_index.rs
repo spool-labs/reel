@@ -122,6 +122,26 @@ impl WriteIndex {
         is_grown
     }
 
+    /// Grow a key's shard a step in each pool short of a row, on the caller's thread, for a reader that replays a writer's open rows
+    /// with no job to grow them, and say whether any pool grew. A shard at its plan grows no further
+    pub fn grow_shard_for(&self, column: ColumnId, key: &[u8], slot: OpenSlot) -> bool {
+        let mut shard = self.shards.write(shard_of(hash_key(column, key)));
+        // only a pool short of this row grows, so a shard short of nodes brings in no slab pages it has no row for
+        let is_slab_short = !shard.slab.has_room(&shard.trees[slot.0 as usize].pages, key.len(), shard.held.pages);
+        let are_nodes_short = !shard.has_nodes() || !shard.rows_fit_nodes(shard.held.rows + 1);
+        let mut is_grown = false;
+        for (room, is_short) in [(shard.slab.room().clone(), is_slab_short), (shard.nodes.room().clone(), are_nodes_short)] {
+            let target = (room.committed() + room.step()).min(room.cap());
+            if is_short && target > room.committed() && room.grow_to(target).is_ok() {
+                is_grown = true;
+            }
+        }
+        if shard.table.can_grow() && !shard.table.has_room_for(1) {
+            is_grown |= shard.table.grow().unwrap_or(false);
+        }
+        is_grown
+    }
+
     /// Read the bytes every shard's key table holds in memory, which it maps apart from the allocator
     pub fn key_tables_in_memory(&self) -> u64 {
         (0..SHARD_COUNT).map(|index| self.shards.read(index).table.heap_bytes().0).sum()

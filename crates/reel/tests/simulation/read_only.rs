@@ -381,7 +381,7 @@ fn least_index(viewer: &Store) -> ByteCount {
     ByteCount(shard.heap_bytes().0 * SHARD_COUNT as u64)
 }
 
-// a view of a finished store holds the least write index, and its record cache has what a writer's index would
+// a view of a finished store holds about the least write index, under a writer's
 #[test]
 fn a_finished_store_is_viewed_with_the_least_index() {
     let io = SimulatedIo::new(Seed(32));
@@ -393,7 +393,8 @@ fn a_finished_store_is_viewed_with_the_least_index() {
     drop(store);
     let viewer = view(&io);
     let memory = viewer.memory_report();
-    assert_eq!(memory.write_index, least_index(&viewer), "{memory:?}");
+    // its pools start at the least shard and keep the writer's plan as room, whose key tables and nodes start in proportion to it
+    assert!(memory.write_index.0 <= least_index(&viewer).0 * 2, "{memory:?}");
     assert!(memory.write_index < writer_index, "{memory:?}");
     assert_eq!(keys(&viewer).len(), KEYS as usize);
     viewer.close().expect("close");
@@ -466,6 +467,35 @@ fn a_view_holds_many_versions_of_one_key() {
 
 // versions of one key a writer holds open, past what one shard of a view sized for them spread over every shard takes
 const CURSOR_VERSIONS: u64 = 20_000;
+
+// a view holds its sorted index for the rows on disk and its record cache at the least a cache holds, since it takes no new sorted
+// rows and reads a key a few times at most, where a reader's caches used to start at their whole shares
+#[test]
+fn a_view_holds_small_caches() {
+    const SORTED: ColumnId = ColumnId(2);
+    let io = SimulatedIo::new(Seed(36));
+    let mut config = config();
+    config.columns.push(ColumnConfig { id: SORTED, name: "sorted".to_string(), key_shape: KeyShape::Fixed { width: 8 }, index: ColumnIndex::Sorted, ..config.columns[0].clone() });
+    let store = ReelStore::open(io.clone(), &config).expect("open");
+    for number in 0..VIEW_SORTED_ROWS {
+        store.put(SORTED, &number.to_be_bytes(), b"value").expect("put");
+    }
+    seal(&store, &io);
+    let viewer = ReelStore::open_read_only(io.clone(), &config).expect("open read-only");
+    let memory = viewer.memory_report();
+    let wanted = reel::index::sorted_keys::planned_index_bytes(8, RowCount(VIEW_SORTED_ROWS * 2));
+    assert!(memory.sorted_indexes <= wanted, "the view's sorted index holds {:?} for {VIEW_SORTED_ROWS} rows, past {wanted:?}", memory.sorted_indexes);
+    // each shard's index and counts round up to whole pages
+    let rounding = 2 * reel::index::record_cache::CACHE_SHARDS as u64 * reel::region::page_bytes() as u64;
+    assert!(memory.record_cache.0 <= reel::index::record_cache::RecordCache::least_bytes() * 4 + rounding, "the view's record cache holds {:?}", memory.record_cache);
+    let mut found = Vec::new();
+    assert!(viewer.get(SORTED, &7_u64.to_be_bytes(), &mut found).expect("get") && found == b"value");
+    viewer.close().expect("close");
+    store.close().expect("close");
+}
+
+// sorted rows a view's store holds on disk
+const VIEW_SORTED_ROWS: u64 = 2_000;
 
 // keys a writer has out once it has added more past the first ones
 const GROWN_KEYS: u64 = 20_000;

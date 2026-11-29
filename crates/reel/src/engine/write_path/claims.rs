@@ -191,7 +191,9 @@ impl<Backend: Io> EngineState<Backend> {
         let _waiting = IndexWait::new(&self.index_waiters);
         let deadline = self.io.now().0.saturating_add(INDEX_WAIT.0);
         let own = &self.volumes[self.column(column)?.volume.0 as usize];
-        // the slab may only need its next part, which the reserve job brings in
+        // the slab may only need its next part, which the reserve job brings in, and a room an idle trim emptied hears of the wait
+        // here, since no take ran to ask
+        self.index.note_short(column, key, slot);
         if let Some(task) = self.reserve_task.get() {
             task.wake();
         }

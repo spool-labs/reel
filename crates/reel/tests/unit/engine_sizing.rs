@@ -337,14 +337,16 @@ fn shrunk_index_seals_by_bytes() {
     assert!(index_rows / LEAST_SEAL_DIVISOR > planned.segment_bytes.0 / WIDE_RECORD, "the seal floor undercuts a full segment");
 }
 
-// a store of very wide records keeps a quarter of the planned index, so small rows after the open still seal at a fair size
+// a store of very wide records keeps a quarter of the planned index, so small rows after the open still seal at a fair size. Its
+// records are past what the record cache takes, so the room the index frees stays unheld
 #[test]
 fn shrink_keeps_a_quarter() {
     let planned = EngineSizing::for_store(&shape(TWO_GIB, 1));
     let huge = planned.for_mean_record(Some(HUGE_RECORD), 1);
     let planned_rows = planned.segment_rows.0 * 8 / SEAL_ROWS_EIGHTHS;
     assert_eq!(huge.segment_rows.0, planned_rows / LEAST_INDEX_DIVISOR * SEAL_ROWS_EIGHTHS / 8);
-    assert!(huge.record_share > planned.record_share);
+    assert!(huge.shard.heap_bytes() < planned.shard.heap_bytes(), "the index held its planned room");
+    assert_eq!(huge.record_share, planned.record_share, "the record cache took room its records are too large for");
 }
 
 // a shard's sizing reads the heap the built shard holds with the open counts the index keeps beside it, so what the index frees

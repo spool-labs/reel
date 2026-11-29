@@ -235,6 +235,65 @@ fn quiet_pools_send_spare_buffers_away() {
     store.close().expect("close");
 }
 
+// a write index with no open row gives every room's pages back after the decay, and the next put waits for the job's step and
+// lands as before
+#[test]
+fn an_empty_write_index_gives_its_rooms_back() {
+    let io = SimulatedIo::new(Seed(6));
+    let store: Store = ReelStore::open(io.clone(), &config(reel::config::NO_WORKERS)).expect("open");
+    for number in 0..KEYS {
+        store.put(COLUMN, format!("key-{number:04}").as_bytes(), b"first").expect("put");
+    }
+    store.seal_now();
+    settle(&io);
+    for _second in 0..3 * reel::pool_room::DECAY_NANOS / 1_000_000_000 {
+        io.advance_clock(Nanoseconds(1_000_000_000));
+        settle(&io);
+    }
+    let held: usize = store.state.index.rooms().iter().map(|room| room.committed()).sum();
+    for room in store.state.index.rooms().iter().filter(|room| room.committed() > 0) { eprintln!("DBG room committed {} used {} extent {} trimmed? share {}", room.committed(), room.used(), room.extent(), room.share()); }
+    assert_eq!(held, 0, "the empty write index kept {held} B of pages");
+    for number in 0..KEYS {
+        store.put(COLUMN, format!("key-{number:04}").as_bytes(), b"second").expect("put after the quiet spell");
+    }
+    let mut value = Vec::new();
+    for number in 0..KEYS {
+        assert!(store.get(COLUMN, format!("key-{number:04}").as_bytes(), &mut value).expect("get") && value == b"second", "key {number} read back wrong");
+    }
+    store.close().expect("close");
+}
+
+// free slots past one ready spare send their queue, spare group and windows away after a quiet spell, and segments that need more
+// slots after it wait for the job to bring them back, then write and read as before
+#[test]
+fn quiet_slots_go_away_and_come_back_for_new_segments() {
+    let io = SimulatedIo::new(Seed(7));
+    let store: Store = ReelStore::open(io.clone(), &config(reel::config::NO_WORKERS)).expect("open");
+    let state = &store.state;
+    let slots = state.queues.len();
+    assert!(slots > 2, "the store has {slots} slots");
+    for _second in 0..3 * reel::pool_room::DECAY_NANOS / 1_000_000_000 {
+        io.advance_clock(Nanoseconds(1_000_000_000));
+        settle(&io);
+    }
+    assert_eq!(reel::guard::hold(&state.away_slots).len(), slots - 1, "the quiet store kept more than one slot ready");
+    assert!(store.memory_report().job_buffers_given.0 > 0, "the held figure kept the slots");
+    for round in 0..slots as u64 {
+        for number in 0..KEYS {
+            store.put(COLUMN, format!("key-{round}-{number:04}").as_bytes(), format!("value-{round}").as_bytes()).expect("put after the quiet spell");
+        }
+        store.seal_now();
+    }
+    settle(&io);
+    let mut value = Vec::new();
+    for round in 0..slots as u64 {
+        for number in 0..KEYS {
+            assert!(store.get(COLUMN, format!("key-{round}-{number:04}").as_bytes(), &mut value).expect("get") && value == format!("value-{round}").as_bytes(), "key {round} {number} read back wrong");
+        }
+    }
+    store.close().expect("close");
+}
+
 // a count the budget can't hold is refused, by name
 #[test]
 fn refused_at_open() {

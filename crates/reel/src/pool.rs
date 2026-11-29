@@ -64,6 +64,8 @@ pub struct Pool<Item> {
     asking: AtomicUsize,
     /// The fewest items free since the job last looked, which tells the most a spell had in use
     low_free: AtomicUsize,
+    /// The most the window before this one had in use, so a burst every other window keeps its items
+    last_peak: AtomicUsize,
     /// What a take that finds too few ready items and some away calls: it asks the job to bring them back and waits once
     on_short: OnceLock<ShortWake>,
     /// How an item away comes back, set at the job's first idle step, for a take whose asks the job never answered
@@ -174,6 +176,7 @@ impl<Item> Pool<Item> {
             away_count: AtomicUsize::new(0),
             asking: AtomicUsize::new(0),
             low_free: AtomicUsize::new(count),
+            last_peak: AtomicUsize::new(0),
             on_short: OnceLock::new(),
             take_back: OnceLock::new(),
             self_brought: AtomicU64::new(0),
@@ -547,7 +550,7 @@ impl<Item: IdleItem> Pool<Item> {
         if is_window_end {
             let ready = self.slots.len() - away.len();
             let peak = ready.saturating_sub(self.low_free.load(Ordering::Acquire));
-            let keep = (peak + 1).min(ready);
+            let keep = (peak.max(self.last_peak.swap(peak, Ordering::AcqRel)) + 1).min(ready);
             for _item in keep..ready {
                 let Some(mut item) = self.grab_spare() else {
                     break;

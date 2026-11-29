@@ -192,13 +192,17 @@ impl<Backend: Io> ReserveJob<Backend> {
         self.step_idle_shares(now, target);
         self.wake_idle_jobs(now);
         self.step_idle_pools(now);
+        self.step_idle_slots(now);
         self.grow_pool_steps(target);
         // a segment the filter arena had no room for gets it after the pools, which writers wait on, on this thread, and the planner
         // loads it on its next step
+        // the host's room comes first, so no cache gives shards up for a grow the host then refuses, and the grow takes the step
+        // the caches made room for: a larger ask the filter job made since waits for the next pass
         if let Some(step) = self.state.filter_arena.next_grow()
+            && step <= host_left(&self.state.io.host_memory())
             && room_for_arena(&self.state, step) >= step
         {
-            let mut room_left = host_left(&self.state.io.host_memory()).min(target.saturating_sub(self.held_bytes()));
+            let mut room_left = host_left(&self.state.io.host_memory()).min(target.saturating_sub(self.held_bytes())).min(step);
             if matches!(self.state.filter_arena.grow_step(&mut room_left), Ok(true))
                 && let Some(task) = self.state.planner_task.get()
             {
@@ -212,14 +216,12 @@ impl<Backend: Io> ReserveJob<Backend> {
     fn step_idle_pools(&self, now: u64) {
         let state = &self.state;
         let since = state.pool_window_since.load(Ordering::Acquire);
-        let mut is_window_end = since > 0 && now.saturating_sub(since) >= decay_nanos();
+        let is_window_end = since > 0 && now.saturating_sub(since) >= decay_nanos();
         if since == 0 || is_window_end {
             state.pool_window_since.store(now.max(1), Ordering::Release);
         }
         #[cfg(feature = "test-hooks")]
-        if IDLE_GIVE_BACK_OFF.load(Ordering::Acquire) {
-            is_window_end = false;
-        }
+        let is_window_end = is_window_end && !IDLE_GIVE_BACK_OFF.load(Ordering::Acquire);
         let moves = [
             state.record_readers.step_idle(is_window_end),
             state.footer_readers.step_idle(is_window_end),
@@ -241,6 +243,53 @@ impl<Backend: Io> ReserveJob<Backend> {
             if moved.brought > 0 {
                 let _left = state.job_buffers_given.fetch_update(Ordering::AcqRel, Ordering::Acquire, |given| Some(given.saturating_sub(moved.brought)));
             }
+        }
+    }
+
+    /// Bring an away slot back, its buffers written in on this thread, when no slot is ready or a writer waits for one, and send
+    /// the free slots past one ready spare that have had no segment for the decay away with their pages given back
+    fn step_idle_slots(&self, now: u64) {
+        let state = &self.state;
+        let brought = {
+            let free = hold(&state.free_slots);
+            let mut away = hold(&state.away_slots);
+            if free.is_empty() || state.slot_line.has_sleepers() { away.pop() } else { None }
+        };
+        if let Some(slot) = brought {
+            let _taken = state.move_slot_pages(slot, false);
+            let given = state.slot_given[slot.0 as usize].swap(0, Ordering::AcqRel);
+            let _left = state.job_buffers_given.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| Some(held.saturating_sub(given)));
+            state.slot_freed_at[slot.0 as usize].store(now.max(1), Ordering::Release);
+            hold(&state.free_slots).push(slot);
+            state.slot_line.wake();
+            return;
+        }
+        #[cfg(feature = "test-hooks")]
+        if IDLE_GIVE_BACK_OFF.load(Ordering::Acquire) {
+            return;
+        }
+        let quiet = {
+            let mut free = hold(&state.free_slots);
+            let at = free.iter().position(|slot| {
+                let freed = state.slot_freed_at[slot.0 as usize].load(Ordering::Acquire);
+                freed != 0 && now.saturating_sub(freed) >= decay_nanos()
+            });
+            // a slot open never freed counts as freed now, and one ready spare stays
+            match at.filter(|_at| free.len() > 1) {
+                Some(at) => Some(free.swap_remove(at)),
+                None => {
+                    for slot in free.iter() {
+                        let _set = state.slot_freed_at[slot.0 as usize].compare_exchange(0, now.max(1), Ordering::AcqRel, Ordering::Acquire);
+                    }
+                    None
+                },
+            }
+        };
+        if let Some(slot) = quiet {
+            let given = state.move_slot_pages(slot, true);
+            state.slot_given[slot.0 as usize].store(given, Ordering::Release);
+            state.job_buffers_given.fetch_add(given, Ordering::AcqRel);
+            hold(&state.away_slots).push(slot);
         }
     }
 

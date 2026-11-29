@@ -130,7 +130,14 @@ impl<Backend: Io> EngineState<Backend> {
     /// or damage keeps its rows counted, since its walks take the step that answers one key at a time. Each slot's floors are
     /// read before the shards' locks, and a floor read early is lower, so it drops fewer graves
     pub fn enter_open_rows(&self, run: &mut EnterRun) -> u64 {
+        run.is_stopped = false;
         if self.is_read_only {
+            return 0;
+        }
+        // an entering holds each shard's write lock for thousands of rows, which a seal's walk and every writer wait behind, so it
+        // runs only while no writer waits and no seal is due
+        if !self.is_entering_open() {
+            run.is_stopped = true;
             return 0;
         }
         self.stop_counting_full_indexes();
@@ -157,11 +164,29 @@ impl<Backend: Io> EngineState<Backend> {
             return 0;
         }
         let index_of = |column: ColumnId| self.sorted_index(column).filter(|index| index.mark().is_none());
-        let entered: u64 = (0..SHARD_COUNT).map(|shard| self.index.enter_shard(shard, &floors, index_of, run)).sum();
+        // a put or a read that came in while the pass held a shard waits on its lock, which no count of waiters sees. Every caller is
+        // counted before it takes a lock, so the pass stops at the next look once any caller has come since it began
+        let callers_at = self.caller_ops.total();
+        let is_open = || self.is_entering_open() && self.caller_ops.total() == callers_at;
+        let mut entered = 0;
+        for shard in 0..SHARD_COUNT {
+            entered += self.index.enter_shard(shard, &floors, index_of, run, &is_open);
+            if run.is_stopped {
+                break;
+            }
+        }
         self.rows_entered.fetch_add(entered, Ordering::Relaxed);
         // an entering can fill an index, which marks it
         self.stop_counting_full_indexes();
         entered
+    }
+
+    /// Check an entering may take the shards: no writer waits for index room, a slot or its ration, and no volume has a seal due or
+    /// running, whose walk would wait behind the entering's holds
+    pub fn is_entering_open(&self) -> bool {
+        self.index_waiters.load(Ordering::Acquire) == 0
+            && !self.slot_line.has_sleepers()
+            && self.volumes.iter().all(|volume| !volume.ration.has_line_of_writers() && !crate::engine::reports::has_seal_work(volume))
     }
 
     /// Stop counting the open rows of a sorted column whose index is missing or full. They stay open, and out of the counts they

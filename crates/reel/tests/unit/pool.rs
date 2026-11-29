@@ -212,3 +212,21 @@ fn sleeper_is_not_passed_over() {
         assert!(pool.passes() <= 1, "the sleeper was passed over {} times", pool.passes());
     });
 }
+
+// a pool keeps the larger of its last two windows' peaks and one spare, so a burst every other window finds its items ready, and two
+// quiet windows in a row send the rest away
+#[test]
+fn quiet_windows_send_items_away_past_two_peaks() {
+    let pool = Pool::new((0..4).map(|_item| vec![0_u8; 64 * 1024]).collect::<Vec<_>>());
+    let mut items = Vec::new();
+    pool.take_many(3, &mut items);
+    pool.give_back_all(&mut items);
+    assert_eq!(pool.step_idle(true).given, 0, "the window that used three gave items back");
+    assert_eq!(pool.away_count(), 0);
+    assert_eq!(pool.step_idle(true).given, 0, "a quiet window right after a busy one gave items back");
+    assert_eq!(pool.away_count(), 0);
+    assert!(pool.step_idle(true).given > 0, "two quiet windows kept every item");
+    assert_eq!(pool.away_count(), 3, "two quiet windows kept more than one spare");
+    let brought = pool.step_idle(false);
+    assert_eq!(brought.brought, 0, "nothing asked, and items came back");
+}

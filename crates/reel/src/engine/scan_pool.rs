@@ -24,6 +24,8 @@ pub struct ScanPool {
     /// Scans callers hold now, and the most they held since the job last looked
     in_use: AtomicUsize,
     peak: AtomicUsize,
+    /// The most the window before this one held, so a burst every other window keeps its scans
+    last_peak: AtomicUsize,
     /// Scans takes waiting on the job ask for
     asking: AtomicUsize,
     on_short: OnceLock<ShortWake>,
@@ -42,6 +44,7 @@ impl ScanPool {
             away_count: AtomicUsize::new(0),
             in_use: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            last_peak: AtomicUsize::new(0),
             asking: AtomicUsize::new(0),
             on_short: OnceLock::new(),
             self_brought: std::sync::atomic::AtomicU64::new(0),
@@ -158,7 +161,8 @@ impl ScanPool {
         }
         if is_window_end {
             let ready = self.slots.len() - away.len();
-            let keep = (self.peak.load(Ordering::Acquire) + 1).min(ready);
+            let peak = self.peak.load(Ordering::Acquire);
+            let keep = (peak.max(self.last_peak.swap(peak, Ordering::AcqRel)) + 1).min(ready);
             for _scan in keep..ready {
                 let Some(mut scan) = self.take_slot() else {
                     break;

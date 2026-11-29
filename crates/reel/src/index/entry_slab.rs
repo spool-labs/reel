@@ -103,7 +103,7 @@ impl EntrySlab {
     /// Reserve room for a whole number of pages and bring the first of them into memory
     pub fn growing(pages: PageCount, first: PageCount) -> Result<Self> {
         let bytes = |count: PageCount| ByteCount(u64::from(count.0) * PAGE_BYTES as u64);
-        let room = PoolRoom::reserve_paged(bytes(pages), bytes(first.min(pages)), PAGE_BYTES)?;
+        let room = PoolRoom::reserve_paged(bytes(pages), bytes(first.min(pages)), PAGE_BYTES)?.emptied_when_idle();
         Ok(Self { room: Arc::new(room), next_page: touched_filled(pages.0 as usize, NO_PAGE) })
     }
 
@@ -195,7 +195,12 @@ impl EntrySlab {
     /// Claim bytes in the chain's newest page, taking a free page when it's full
     pub fn claim(&mut self, chain: &mut PageChain, size: usize) -> Option<usize> {
         if chain.used + size > PAGE_BYTES {
-            let page = PageIndex(self.room.take_page()?);
+            // a take that finds no page asks the job for the next step, as a room an idle trim emptied needs
+            let Some(page) = self.room.take_page() else {
+                self.room.note_wanted();
+                return None;
+            };
+            let page = PageIndex(page);
             self.next_page[page.0 as usize] = chain.newest;
             if chain.oldest == NO_PAGE {
                 chain.oldest = page;

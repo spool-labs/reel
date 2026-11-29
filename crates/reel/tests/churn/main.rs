@@ -373,6 +373,34 @@ fn scans_beside_a_writer_read_wide_open_rows() {
     scan_model(WIDE_MODEL_VALUE_BYTES);
 }
 
+/// Say what a walk held when it passed an acknowledged key: its path, its index batch, the skipped key's shard head against the
+/// shard's count now, and where the write index and the sorted index stand on that key
+fn describe_scan(store: &Store, scan: &reel::engine::scan_state::ScanState, skipped: &[u8]) -> String {
+    use reel::index::key_hash::hash_key;
+    use reel::index::write_index::shard_of;
+    use std::fmt::Write;
+    let state = &store.state;
+    let volume = &state.volumes[0];
+    let index = state.sorted_index(MODEL_COLUMN);
+    let generation = state.directories[MODEL_COLUMN.0 as usize].as_ref().map(|directory| directory.generation());
+    let point = state.read_point(volume);
+    let shard = shard_of(hash_key(MODEL_COLUMN, skipped));
+    let mut out = String::new();
+    let _w = writeln!(out, "scan at the pass: direction {:?}, point {:?}, batch point {:?}, read point now {point:?}", scan.direction, scan.point, scan.batch.point);
+    let _w = writeln!(out, "  generation {} against the directory's {generation:?}, on index {}, off index {}, drops {} against {:?}", scan.generation, scan.is_on_index, scan.is_off_index, scan.sorted_drops, index.map(|index| index.drops_seen()));
+    let _w = writeln!(out, "  sorted entered {} against the index's {:?}, mark {:?}, sorted next {} of {}, done {}", scan.sorted_entered, index.map(|index| index.entered()), index.map(|index| index.mark()), scan.sorted_next, scan.sorted.len(), scan.is_sorted_done);
+    let _w = writeln!(out, "  heads mark {:?}, closest head {:?}, position {:?} inclusive {}", scan.heads_mark, scan.closest_head, scan.position, scan.is_inclusive);
+    let _w = writeln!(out, "  skipped key's shard {shard}: the index finds {:?} at the read point now, the sorted index holds {:?}", state.index.lookup(MODEL_COLUMN, skipped, point, volume.view()).row, index.and_then(|index| index.find(skipped)));
+    for (at, head) in scan.heads.iter().enumerate().filter(|(at, head)| *at == shard || head.is_bound || head.changes != state.index.change_count(*at)) {
+        let _w = writeln!(
+            out,
+            "  head {at}: placed {} at {:?}, bound {}, has key {} {:?}, changes {} against {} now, ahead {} keys from {} at {:?}",
+            head.is_placed, head.placed_at, head.is_bound, head.has_key, head.key, head.changes, state.index.change_count(at), head.ahead.count, head.ahead.changes, head.ahead.point,
+        );
+    }
+    out
+}
+
 fn scan_model(value_bytes: usize) {
     let root = scratch_root().join(format!("scan-model-{value_bytes}"));
     fs::create_dir_all(&root).expect("create");
@@ -458,6 +486,9 @@ fn scan_model(value_bytes: usize) {
                                 Direction::Ascending => *skipped < name,
                                 Direction::Descending => *skipped > name,
                             };
+                            if is_skipped {
+                                eprintln!("{}", describe_scan(store, &scan, skipped));
+                            }
                             assert!(!is_skipped, "{skipped:?} was in before its batch and the walk passed it for {name:?}");
                         }
                         let (number, version) = number_and_version(&value);

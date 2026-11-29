@@ -54,9 +54,10 @@ fn key_table_grow_hold() {
         let (mut keys, mut grown, mut longest) = (0_u64, 0, std::time::Duration::ZERO);
         loop {
             if table.wants_to_grow() {
-                let started = std::time::Instant::now();
+                // the thread's own CPU time is the rehash's cost, page-ins and all, which a test beside it taking the core can't add to
+                let started = reel::engine::reports::thread_cpu();
                 assert!(table.grow().expect("grow"));
-                longest = longest.max(started.elapsed());
+                longest = longest.max(std::time::Duration::from_nanos(reel::engine::reports::thread_cpu().0.saturating_sub(started.0)));
                 grown += 1;
                 continue;
             }
@@ -74,7 +75,7 @@ fn key_table_grow_hold() {
         (longest, grown, keys, table.size())
     };
     for most in [1_usize << 18, 1 << 19, 1 << 21] {
-        // the least of a few fills' longest grows is the rehash's own cost, past a test beside it taking the core
+        // the least of a few fills' longest grows is the rehash's own cost
         let runs: Vec<_> = (0..5).map(|_run| fill(most)).collect();
         let (longest, grown, keys, size) = runs.iter().min_by_key(|run| run.0).copied().expect("a run");
         println!("{grown} grows to {size} slots for {keys} keys, the longest held {longest:?} at the least of five fills");

@@ -391,7 +391,8 @@ impl EngineSizing {
 
     /// Size the write index for the rows a segment of this mean record holds, with the seal's margin and twice that again for
     /// writers in flight, and give what it no longer needs to the record cache. A store of small rows, or one with nothing on
-    /// disk, keeps the index as planned
+    /// disk, keeps the index as planned. A store whose mean record is past what the record cache takes holds the freed room
+    /// nowhere, since its main reads could never use the cache
     pub fn for_mean_record(self, mean_record: Option<u64>, volumes: u64) -> Self {
         let Some(mean_record) = mean_record.filter(|bytes| *bytes > 0) else {
             return self;
@@ -403,13 +404,15 @@ impl EngineSizing {
         if wanted_rows >= planned_rows {
             return self;
         }
-        // the record cache takes what the index really frees, so the budget holds the same
+        // the record cache takes what the index really frees, so the budget holds the same, unless its records are past what the
+        // cache takes, and the room stays unheld
         let shard = shard_for_rows(wanted_rows, self.shard.open_slots);
         let freed = (self.shard.heap_bytes().0.saturating_sub(shard.heap_bytes().0)) * SHARD_COUNT as u64;
+        let is_cached = mean_record <= crate::index::record_cache::MOST_CACHED_BYTES as u64;
         Self {
             segment_rows: RowCount(wanted_rows * SEAL_ROWS_EIGHTHS / 8),
             shard,
-            record_share: ByteCount(self.record_share.0 + freed),
+            record_share: ByteCount(self.record_share.0 + if is_cached { freed } else { 0 }),
             ..self
         }
     }

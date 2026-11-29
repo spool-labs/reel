@@ -89,7 +89,7 @@ impl NodePool {
     /// Reserve room for this many nodes, with the pages for the first ones in memory and the rest for the reserve job to bring in
     pub fn growing(capacity: NodeCount, first: NodeCount) -> Result<Self> {
         let pages = |count: NodeCount| ByteCount(u64::from(count.0.div_ceil(NODES_PER_PAGE)) * NODE_PAGE_BYTES as u64);
-        let room = PoolRoom::reserve_paged(pages(capacity), pages(NodeCount(first.0.min(capacity.0))), NODE_PAGE_BYTES)?;
+        let room = PoolRoom::reserve_paged(pages(capacity), pages(NodeCount(first.0.min(capacity.0))), NODE_PAGE_BYTES)?.emptied_when_idle();
         let most = room.most_pages() as usize;
         Ok(Self { room: Arc::new(room), free_head: NO_NODE, free_count: NodeCount(0), pages: touched_room(most), version_floor: 0, resets: 0, idle_steps: 0 })
     }

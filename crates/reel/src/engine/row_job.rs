@@ -174,6 +174,10 @@ impl<Backend: Io> RowJob<Backend> {
         }
         watch.entered_at = changes;
         let _entered = self.state.enter_open_rows(&mut watch.run);
+        // a pass the gate stopped or never let start enters again at the job's next look, which a seal's end or a write brings
+        if watch.run.is_stopped {
+            watch.entered_at = u64::MAX;
+        }
         None
     }
 

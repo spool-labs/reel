@@ -633,6 +633,9 @@ pub struct MaintenanceReport {
     pub share_waits: u64,
     /// Times a job took its own buffers back after a quiet spell
     pub job_buffer_takes: u64,
+    /// Pooled buffers and scans a caller brought back itself after the job left its asks unanswered, which a running store keeps
+    /// at 0
+    pub pool_self_brought: u64,
     /// Walk lookups through the cursor: segments it pinned, runs it copied again, rows it answered, rows it sent to the table
     pub cursor_lookups: [u64; 4],
     /// Merge lookups through the cursor, as above, then merge rows asked outside the merge and rows an unwalked merge settled alone
@@ -793,6 +796,7 @@ impl MaintenanceReport {
             record_cache_misses: 0,
             share_waits: 0,
             job_buffer_takes: 0,
+            pool_self_brought: 0,
             record_cache_admits: 0,
             record_cache_values: 0,
             cursor_lookups: [0; 4],

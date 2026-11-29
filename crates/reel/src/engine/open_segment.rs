@@ -147,6 +147,12 @@ impl RecordWindow {
         ByteCount((self.words.capacity() * size_of::<AtomicU64>()) as u64)
     }
 
+    /// Read where the window's words lie and how many it has room for, for a slot with no segment whose pages go back. A new
+    /// segment resets the window before any use
+    pub fn room(&self) -> (*mut AtomicU64, usize) {
+        (self.words.as_ptr().cast_mut(), self.words.capacity())
+    }
+
     /// Count the bytes of records in the window
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Acquire)

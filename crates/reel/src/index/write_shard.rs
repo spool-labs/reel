@@ -147,6 +147,18 @@ impl WriteShard {
             && (self.held.rows == 0 || self.rows_fit_nodes(self.held.rows + 1))
     }
 
+    /// Ask the job for the next step of each pool that lacks room for a row, the way a refused take does, for a writer about to wait
+    /// on rooms an idle trim emptied, where no take ran to ask
+    pub fn note_short(&self, slot: OpenSlot, key_length: usize) {
+        let tree = &self.trees[slot.0 as usize];
+        if !self.slab.has_room(&tree.pages, key_length, self.held.pages) {
+            self.slab.room().note_wanted();
+        }
+        if !self.has_nodes() || !self.rows_fit_nodes(self.held.rows + 1) {
+            self.nodes.note_short();
+        }
+    }
+
     /// Check the slab is what lacks room and it can still grow, so a writer waits for its next part instead of sealing early
     pub fn waits_for_slab(&self) -> bool {
         let room = self.slab.room();
@@ -207,7 +219,16 @@ impl WriteShard {
             self.wanted_rows = self.wanted_rows.max(rows);
             return false;
         }
-        if !self.slab.has_free_pages(pages) || !self.rows_fit_nodes(rows) {
+        let is_slab_short = !self.slab.has_free_pages(pages);
+        let are_nodes_short = !self.rows_fit_nodes(rows);
+        if is_slab_short || are_nodes_short {
+            // the job hears of the pool that is short, as a refused take tells it, so a room an idle trim emptied grows
+            if is_slab_short {
+                self.slab.room().note_wanted();
+            }
+            if are_nodes_short {
+                self.nodes.note_short();
+            }
             return false;
         }
         self.held = ShardHold { rows, pages };
@@ -219,7 +240,9 @@ impl WriteShard {
     pub fn waits_for_nodes(&self, need: &ShardNeed) -> Option<bool> {
         let rows = self.held.rows + need.rows;
         let pages = PageCount(self.held.pages.0 + need.pages().0);
-        if !self.slab.has_free_pages(pages) {
+        // a slab short of pages it can still bring in waits for them as the nodes do, which an idle trim that emptied it needs
+        let is_slab_short = !self.slab.has_free_pages(pages);
+        if is_slab_short && !(self.slab.total_pages() < self.slab.most_pages() && self.slab.room().can_grow()) {
             return None;
         }
         // a table or a node pool short of what the job can still bring in waits for it, and either that can't grow seals
@@ -228,7 +251,7 @@ impl WriteShard {
         if (is_table_short && !self.table.can_grow()) || (are_nodes_short && !self.nodes.can_grow()) {
             return None;
         }
-        Some(is_table_short || are_nodes_short)
+        Some(is_table_short || are_nodes_short || is_slab_short)
     }
 
     /// Grow the key table when it is past half the keys its size takes or a writer found it short, and say whether it grew. The

@@ -5275,6 +5275,45 @@ fn the_ladder_gives_the_compress_shares_back_and_brings_them_back() {
     store.close().expect("close");
 }
 
+// a sorted index with no key in it keeps its lowest extent through a quiet spell, since it can't wait for the job's step, and its
+// first row after the spell goes in with no mark and no refill
+#[test]
+fn an_empty_sorted_index_takes_its_first_row_after_a_quiet_spell() {
+    let io = SimulatedIo::new(Seed(77));
+    let store = ReelStore::open(io.clone(), &config(CAPACITY)).expect("open");
+    let index = store.state.sorted_index(COLUMN).expect("a sorted column");
+    for _second in 0..2 * reel::pool_room::DECAY_NANOS / 1_000_000_000 {
+        io.advance_clock(Nanoseconds(1_000_000_000));
+        for _step in 0..64 {
+            if io.step_any().is_none() {
+                break;
+            }
+        }
+    }
+    assert!(index.room().committed() > 0, "the empty index gave its whole room back");
+    let refills_before = store.memory_report().sorted_refills;
+    store.put(COLUMN, &key(1), b"value").expect("put");
+    store.seal_now();
+    // step the jobs one at a time and watch the index's mark, which a refill would clear again before the jobs go quiet
+    let (mut was_marked, mut most_past) = (false, 0);
+    for _step in 0..200_000 {
+        if io.step_any().is_none() {
+            io.advance_clock(Nanoseconds(1_000_000));
+            if io.step_any().is_none() && store.state.volumes.iter().all(|volume| volume.sealing.load(Ordering::Acquire) == u64::MAX) && index.entry_count().0 == 1 && index.mark().is_none() {
+                break;
+            }
+        }
+        was_marked |= index.mark().is_some();
+        most_past = most_past.max(index.past_capacity().0);
+    }
+    let refills = store.memory_report().sorted_refills - refills_before;
+    assert_eq!((most_past, refills), (0, 0), "the first row went past the index's room and a refill ran");
+    assert!(!was_marked, "the first row into an empty sorted index after a quiet spell marked it, and a refill had to bring it back");
+    let mut value = Vec::new();
+    assert!(store.get(COLUMN, &key(1), &mut value).expect("get") && value == b"value", "the row read back wrong");
+    store.close().expect("close");
+}
+
 // the job gives the compress shares back once the decay passes with no large value compressed, and the ladder leaves them away
 // while the store is well under its target. The next large put waits for the job to bring them back and is compressed as before
 #[test]
@@ -5580,9 +5619,14 @@ fn an_entering_lets_its_shard_go_between_holds() {
         }
     })));
     assert_eq!(store.state.sorted_index(COLUMN).expect("an index").mark(), None, "the index filled before the entering");
-    let _entered = store.state.enter_open_rows(&mut reel::index::write_index::EnterRun::new());
+    let mut run = reel::index::write_index::EnterRun::new();
+    let _entered = store.state.enter_open_rows(&mut run);
     *reel::guard::hold(&store.state.index.between_enter_holds) = None;
     assert!(lets_go.load(Ordering::Relaxed) > 0, "the entering never let a shard go");
+    // the put that landed between holds stopped the pass, and a pass with no write beside it takes the rest
+    assert!(run.is_stopped, "a put that landed between holds didn't stop the pass");
+    let _rest = store.state.enter_open_rows(&mut run);
+    assert!(!run.is_stopped, "a pass with no write beside it stopped");
     let entered = store.state.rows_entered.load(Ordering::Relaxed);
     assert!(entered >= HOLD_KEYS, "{entered} of {HOLD_KEYS} open rows went in");
     for number in 0..late.load(Ordering::Relaxed).min(HOLD_LATE_KEYS) {
@@ -5596,6 +5640,124 @@ fn an_entering_lets_its_shard_go_between_holds() {
     check(&store, &model, &written);
     check_entries(&store, &model);
 }
+
+// a read that came while the pass held a shard waited on its lock and moved no row, and the pass still stops at its next look
+#[test]
+fn an_entering_stops_for_a_read_between_holds() {
+    let io = SimulatedIo::new(Seed(63));
+    SIM_BUDGET.with(|budget| budget.set(HOLD_BUDGET));
+    let store = Arc::new(open(&io, RowCount(4 * HOLD_KEYS)));
+    SIM_BUDGET.with(|budget| budget.set(BUDGET));
+    for number in 0..HOLD_KEYS {
+        store.put(COLUMN, &key(number), b"held").expect("put");
+        if number % 4_096 == 0 {
+            settle(&io);
+        }
+    }
+    let hook_store = Arc::clone(&store);
+    *reel::guard::hold(&store.state.index.between_enter_holds) = Some(reel::index::write_index::EnterHook(Arc::new(move |_shard| {
+        let mut value = Vec::new();
+        assert!(hook_store.get(COLUMN, &key(0), &mut value).expect("get"), "the read beside the entering missed its key");
+    })));
+    let mut run = reel::index::write_index::EnterRun::new();
+    let _entered = store.state.enter_open_rows(&mut run);
+    *reel::guard::hold(&store.state.index.between_enter_holds) = None;
+    assert!(run.is_stopped, "a read that came between holds didn't stop the pass");
+    let _rest = store.state.enter_open_rows(&mut run);
+    assert!(!run.is_stopped, "a pass with no caller beside it stopped");
+    let entered = store.state.rows_entered.load(Ordering::Relaxed);
+    assert!(entered >= HOLD_KEYS, "{entered} of {HOLD_KEYS} open rows went in");
+}
+
+// an entering holds each shard for thousands of rows, which a seal's walk waits behind, so none starts while a seal is due, and the
+// row job enters once the seal is done
+#[test]
+fn an_entering_waits_for_a_due_seal() {
+    let io = SimulatedIo::new(Seed(62));
+    let store = open(&io, CAPACITY);
+    for number in 0..KEYS {
+        store.put(COLUMN, &key(number), b"due").expect("put");
+    }
+    io.hold_jobs("reel-seal", true);
+    store.seal_now();
+    assert!(reel::engine::reports::has_seal_work(&store.state.volumes[0]), "no seal is due");
+    let entered = store.state.rows_entered.load(Ordering::Relaxed);
+    let mut run = reel::index::write_index::EnterRun::new();
+    assert_eq!(store.state.enter_open_rows(&mut run), 0, "an entering ran with a seal due");
+    assert!(run.is_stopped, "the entering didn't say it waits");
+    assert_eq!(store.state.rows_entered.load(Ordering::Relaxed), entered);
+    io.hold_jobs("reel-seal", false);
+    settle(&io);
+    for number in 0..KEYS {
+        store.put(COLUMN, &extra_key(number), b"after").expect("put");
+    }
+    assert!(store.state.enter_open_rows(&mut run) > 0 && !run.is_stopped, "the entering didn't run once the seal was done");
+    store.close().expect("close");
+}
+
+// a seal that comes due while an entering runs takes the shards from the next hold on: the pass stops, and what it left stays
+// counted until the next quiet spell
+#[test]
+fn an_entering_stops_between_holds_when_a_seal_comes_due() {
+    let io = SimulatedIo::new(Seed(63));
+    SIM_BUDGET.with(|budget| budget.set(HOLD_BUDGET));
+    let store = Arc::new(open(&io, RowCount(4 * HOLD_KEYS)));
+    SIM_BUDGET.with(|budget| budget.set(BUDGET));
+    for number in 0..HOLD_KEYS {
+        store.put(COLUMN, &key(number), b"held").expect("put");
+        if number % 4_096 == 0 {
+            settle(&io);
+        }
+    }
+    let holds = Arc::new(AtomicU64::new(0));
+    let (hook_store, hook_holds) = (Arc::clone(&store), Arc::clone(&holds));
+    *reel::guard::hold(&store.state.index.between_enter_holds) = Some(reel::index::write_index::EnterHook(Arc::new(move |_shard| {
+        if hook_holds.fetch_add(1, Ordering::Relaxed) == 0 {
+            reel::guard::hold(&hook_store.state.volumes[0].claims).open[0].phase = reel::engine::open_segment::SegmentPhase::Sealing;
+        }
+    })));
+    let mut run = reel::index::write_index::EnterRun::new();
+    let entered = store.state.enter_open_rows(&mut run);
+    *reel::guard::hold(&store.state.index.between_enter_holds) = None;
+    assert_eq!(holds.load(Ordering::Relaxed), 1, "the entering held on past the seal that came due");
+    assert!(run.is_stopped, "the entering didn't say it stopped");
+    assert!(entered > 0 && entered < HOLD_KEYS, "the entering took {entered} of {HOLD_KEYS} rows");
+    reel::guard::hold(&store.state.volumes[0].claims).open[0].phase = reel::engine::open_segment::SegmentPhase::Taking;
+    store.close().expect("close");
+}
+
+// an entering that lets a shard go at a plain column's wide key keeps that key in the room it took at open, so it allocates nothing
+// under the shard's lock
+#[test]
+fn an_entering_resumes_past_a_wide_key_in_its_own_room() {
+    let io = SimulatedIo::new(Seed(64));
+    SIM_BUDGET.with(|budget| budget.set(HOLD_BUDGET));
+    let mut both = config(RowCount(4 * HOLD_KEYS));
+    SIM_BUDGET.with(|budget| budget.set(BUDGET));
+    let widest = reel::config::MAX_KEY_BYTES;
+    both.columns.push(ColumnConfig { id: PLAIN, name: "plain".to_string(), index: ColumnIndex::Plain, least_rows: None, key_shape: KeyShape::Variable { most: widest }, ..both.columns[0].clone() });
+    let store = ReelStore::open(io.clone(), &both).expect("open");
+    store.put(COLUMN, &key(0), b"sorted").expect("put");
+    let wide = |number: u64| {
+        let mut name = format!("wide-{number:08}-").into_bytes();
+        name.resize(widest as usize, b'w');
+        name
+    };
+    for number in 0..WIDE_KEYS {
+        store.put(PLAIN, &wide(number), b"plain").expect("put");
+        if number % 4_096 == 0 {
+            settle(&io);
+        }
+    }
+    let mut run = reel::index::write_index::EnterRun::new();
+    let room = run.resume_room();
+    let _entered = store.state.enter_open_rows(&mut run);
+    assert_eq!(run.resume_room(), room, "the entering grew its resume key past the room open gave it");
+    store.close().expect("close");
+}
+
+// plain rows of wide keys, enough that every shard holds more than one entering hold
+const WIDE_KEYS: u64 = 80_000;
 
 const SKIP_KEYS: u64 = 20_000;
 

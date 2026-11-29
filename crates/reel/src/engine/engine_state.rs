@@ -116,6 +116,11 @@ pub struct EngineState<Backend: Io> {
     pub windows: Vec<[RecordWindow; 2]>,
     pub slot_files: Vec<SlotFile<Backend::File>>,
     pub free_slots: Mutex<Vec<OpenSlot>>,
+    /// Free slots whose queue, spare group and windows went back for a quiet spell, which no take sees until the job brings them back
+    pub away_slots: Mutex<Vec<OpenSlot>>,
+    /// When each slot last went free, and the bytes its buffers gave back while away
+    pub slot_freed_at: Vec<AtomicU64>,
+    pub slot_given: Vec<AtomicU64>,
     pub encoders: Pool<RecordEncoder>,
     pub stored_shares: Pool<Vec<u8>>,
     /// Set while the compress shares' pages are given back. Under pressure a large lz4 value is stored as written and takes none,
@@ -544,11 +549,44 @@ impl<Backend: Io> EngineState<Backend> {
         Ok(SegmentNumber(number))
     }
 
-    /// Take a free open slot for a volume
+    /// Take a ready free open slot for a volume. With none ready and some away, the reserve job brings one back and wakes the slot
+    /// line, which the caller waits on
     pub fn take_slot(&self, volume: usize) -> Option<OpenSlot> {
-        let slot = hold(&self.free_slots).pop()?;
+        let Some(slot) = hold(&self.free_slots).pop() else {
+            if !hold(&self.away_slots).is_empty()
+                && let Some(task) = self.reserve_task.get()
+            {
+                task.wake();
+            }
+            return None;
+        };
         self.slot_files[slot.0 as usize].volume.store(volume, Ordering::Release);
         Some(slot)
+    }
+
+    /// Move a slot's buffers' pages: give them back while it is away, or bring them back into memory on this thread, and return
+    /// the bytes. A new segment resets the queue and the windows before it uses them
+    pub fn move_slot_pages(&self, slot: OpenSlot, is_give: bool) -> u64 {
+        let index = slot.0 as usize;
+        let mut moved = 0;
+        {
+            let mut queue = hold(&self.queues[index]);
+            moved += if is_give { queue.filling.give_back_pages() } else { queue.filling.take_back_pages() };
+        }
+        if let Some(group) = hold(&self.spare_groups[index]).as_mut() {
+            moved += if is_give { group.give_back_pages() } else { group.take_back_pages() };
+        }
+        moved as u64 + self.move_window_pages(index, is_give)
+    }
+
+    /// Move the pages of a slot's two windows, which only an owner of the slot touches
+    fn move_window_pages(&self, index: usize, is_give: bool) -> u64 {
+        let mut moved = 0;
+        for window in &self.windows[index] {
+            let (start, capacity) = window.room();
+            moved += if is_give { crate::pool_room::give_back_list(start, 0, capacity) } else { crate::pool_room::take_back_whole(start, capacity) };
+        }
+        moved as u64
     }
 
     /// Check a slot is free
@@ -572,6 +610,7 @@ impl<Backend: Io> EngineState<Backend> {
 
     /// Give a slot back once nothing uses it
     pub fn free_slot(&self, slot: OpenSlot) {
+        self.slot_freed_at[slot.0 as usize].store(self.io.now().0.max(1), Ordering::Release);
         hold(&self.free_slots).push(slot);
         self.slot_line.wake();
     }

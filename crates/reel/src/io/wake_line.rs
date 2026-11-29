@@ -40,6 +40,11 @@ impl WakeLine {
         }
     }
 
+    /// Check anyone sleeps on the line now
+    pub fn has_sleepers(&self) -> bool {
+        self.sleepers.load(Ordering::Acquire) > 0
+    }
+
     /// Sleep until the count moves past what was seen, or at most a while
     pub fn wait(&self, seen: u64, most: Duration) {
         self.sleepers.fetch_add(1, Ordering::AcqRel);

@@ -188,6 +188,15 @@ impl<Backend: Io> EngineState<Backend> {
         report.record_cache_hits = self.record_cache.hits.total();
         report.share_waits = self.idle_shares.waits.load(Ordering::Relaxed);
         report.job_buffer_takes = self.job_buffer_takes.load(Ordering::Relaxed);
+        report.pool_self_brought = self.record_readers.self_brought()
+            + self.footer_readers.self_brought()
+            + self.job_footer_readers.self_brought()
+            + self.ring_record_readers.self_brought()
+            + self.ring_footer_readers.self_brought()
+            + self.batch_rows.self_brought()
+            + self.batch_records.self_brought()
+            + self.batch_lengths.self_brought()
+            + self.read_pool.scans.self_brought();
         report.record_cache_misses = self.record_cache.misses.total();
         report.record_cache_admits = self.record_cache.admits.total();
         report.record_cache_values = self.record_cache.value_count() as u64;

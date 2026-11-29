@@ -332,6 +332,11 @@ impl WriteIndex {
         self.shards.read(shard_of(hash)).has_room(slot, key.len())
     }
 
+    /// Ask the job for the next step of each of a key's shard's pools that lacks room for its row
+    pub fn note_short(&self, column: ColumnId, key: &[u8], slot: OpenSlot) {
+        self.shards.read(shard_of(hash_key(column, key))).note_short(slot, key.len());
+    }
+
     /// Check a key's shard waits only for its slab to grow
     pub fn waits_for_slab(&self, column: ColumnId, key: &[u8]) -> bool {
         self.shards.read(shard_of(hash_key(column, key))).waits_for_slab()
@@ -386,6 +391,7 @@ impl WriteIndex {
         floors: &[Option<Floors>],
         index_of: impl Fn(ColumnId) -> Option<&'index SortedKeys>,
         run: &mut EnterRun,
+        is_open: &dyn Fn() -> bool,
     ) -> u64 {
         let mut entered = 0;
         for slot in 0..floors.len() {
@@ -477,6 +483,16 @@ impl WriteIndex {
                 if let Some(EnterHook(work)) = crate::guard::hold(&self.between_enter_holds).clone() {
                     work(shard);
                 }
+                // a writer that came to wait or a seal that came due takes the shard from here, and the rest waits for a quiet spell
+                if !is_open() {
+                    run.is_stopped = true;
+                    return entered;
+                }
+            }
+            // each slot's tree is a hold of its own, so the next one looks first too
+            if !is_open() {
+                run.is_stopped = true;
+                return entered;
             }
         }
         entered
@@ -525,6 +541,8 @@ pub struct EnterRun {
     addresses: Vec<EntryAddress>,
     /// Older rows of a run's keys, by the run row of their newest, which cover them once it's in
     older: Vec<(usize, EntryAddress)>,
+    /// The pass stopped between holds because a writer came to wait or a seal came due, so the next quiet spell enters again
+    pub is_stopped: bool,
 }
 
 /// What became of a key's newest row in a slot's tree
@@ -543,11 +561,20 @@ impl EnterRun {
     pub fn new() -> Self {
         Self {
             keys: touched_capacity(ENTER_RUN_ROWS * MOST_KEY_BYTES, 0),
-            resume: touched_capacity(MOST_KEY_BYTES, 0),
+            // a hold can end at any column's key, a plain one's as wide as a key comes
+            resume: touched_capacity(crate::config::MAX_KEY_BYTES as usize, 0),
             entries: touched_capacity(ENTER_RUN_ROWS, KeyEntry::default()),
             addresses: touched_capacity(ENTER_RUN_ROWS, NO_ENTRY),
             older: touched_capacity(ENTER_RUN_ROWS, (0, NO_ENTRY)),
+            is_stopped: false,
         }
+    }
+}
+
+impl EnterRun {
+    /// Read the room the resume key has, which an entering fills and never grows
+    pub fn resume_room(&self) -> usize {
+        self.resume.capacity()
     }
 }
 

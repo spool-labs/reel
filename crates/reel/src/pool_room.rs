@@ -16,7 +16,7 @@
 use std::io::{Error, ErrorKind, Result};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use reel_core::units::ByteCount;
 
@@ -265,6 +265,8 @@ pub struct PoolRoom {
     idle_used: AtomicUsize,
     /// Set by an idle trim, and cleared by the next grow. A trimmed room grows a step once fill comes, and not before
     is_trimmed: AtomicBool,
+    /// Set by a take that found no page in memory, and cleared by the next grow
+    is_refused: AtomicBool,
     /// The part the data on disk asks for, which open brings in when the host has room
     first_part: AtomicUsize,
     /// Bytes the room has given back to the kernel, for the report
@@ -283,6 +285,8 @@ pub struct PoolRoom {
     wake: OnceLock<GrowWake>,
     /// A slot a thread for readers that take no lock of the pool, which a release waits out, when the pool has such readers
     read_slots: Option<Box<ReadSlots>>,
+    /// The room's taker asks the job for a step and waits for it, so an idle trim at no use gives back the lowest extent too
+    is_emptied_when_idle: bool,
     pages: Option<RoomPages>,
     /// Set by a test to grow the room whole right after a release takes an extent out, where a grower on another thread can come in
     #[cfg(test)]
@@ -389,6 +393,7 @@ impl PoolRoom {
             is_short: AtomicBool::new(false),
             over_since: AtomicU64::new(0),
             idle_used: AtomicUsize::new(0),
+            is_refused: AtomicBool::new(false),
             is_trimmed: AtomicBool::new(false),
             first_part: AtomicUsize::new(0),
             given_back: AtomicU64::new(0),
@@ -400,6 +405,7 @@ impl PoolRoom {
             has_asked: AtomicBool::new(false),
             wake: OnceLock::new(),
             read_slots: None,
+            is_emptied_when_idle: false,
             pages,
             #[cfg(test)]
             grow_in_release: AtomicBool::new(false),
@@ -517,6 +523,13 @@ impl PoolRoom {
         Ok(())
     }
 
+    /// Let an idle trim at no use give back the room's lowest extent too. Only a room whose taker notes it wants a page and waits
+    /// for the job's step may, since any other taker meets a refused page as a full room
+    pub fn emptied_when_idle(mut self) -> Self {
+        self.is_emptied_when_idle = true;
+        self
+    }
+
     /// Give the room a slot a thread for readers that take no lock of the pool, so a release waits them out
     pub fn read_unlocked(mut self) -> Self {
         self.read_slots = Some(Box::new(ReadSlots {
@@ -541,6 +554,7 @@ impl PoolRoom {
     /// Note a take refused for want of a free page in memory as use of every byte in it, so the job brings in the next step. The
     /// next take or give notes the real use
     pub fn note_wanted(&self) {
+        self.is_refused.store(true, Ordering::Release);
         self.note_used(self.committed().max(self.used()));
     }
 
@@ -586,8 +600,9 @@ impl PoolRoom {
             return None;
         }
         let free = committed.saturating_sub(used);
+        // a trimmed room wants its step once fill comes, or a take found no page, as in a room trimmed to no extent
         let wants = if self.is_trimmed.load(Ordering::Acquire) {
-            used > self.idle_used.load(Ordering::Relaxed)
+            used > self.idle_used.load(Ordering::Relaxed) || self.is_refused.load(Ordering::Acquire)
         } else {
             free < self.step()
         };
@@ -624,6 +639,7 @@ impl PoolRoom {
             }
             self.grow_to(target)?;
             self.is_trimmed.store(false, Ordering::Release);
+            self.is_refused.store(false, Ordering::Release);
             *host_left -= step;
             self.is_short.store(false, Ordering::Release);
             grew = true;
@@ -691,14 +707,20 @@ impl PoolRoom {
     }
 
     /// Give back the highest empty extents of a paged pool that has held more than an extent past its use with no fill for the
-    /// decay, down to its use and one extent, and return the bytes given back. A pool keeps its lowest extent
+    /// decay, down to its use and one extent, and return the bytes given back. A room emptied when idle with no page in use gives
+    /// its lowest extent back too, and its first page after that waits for the job's step as any page past a full room does
     pub fn release_idle(&self, now: u64) -> usize {
         let Some(pages) = &self.pages else {
             return 0;
         };
         let used = self.used();
         let committed = self.committed();
-        if committed <= used + self.extent {
+        let is_emptied = used == 0 && self.is_emptied_when_idle;
+        // the off arm of a first-burst row keeps the last extent, as a store before the idle give-backs did
+        #[cfg(feature = "test-hooks")]
+        let is_emptied = is_emptied && !crate::engine::reserve_job::IDLE_GIVE_BACK_OFF.load(Ordering::Acquire);
+        let keep = if is_emptied { 0 } else { used + self.extent };
+        if committed <= keep {
             self.over_since.store(0, Ordering::Relaxed);
             return 0;
         }
@@ -718,7 +740,7 @@ impl PoolRoom {
         if now.saturating_sub(since) < decay_nanos() {
             return 0;
         }
-        let given = self.release_down_to(pages, used + self.extent);
+        let given = if is_emptied { self.release_all_empty(pages) } else { self.release_down_to(pages, keep) };
         if self.committed() < committed {
             self.is_trimmed.store(true, Ordering::Release);
         }
@@ -733,6 +755,18 @@ impl PoolRoom {
             Some(pages) => self.release_down_to(pages, self.used() + self.step()),
             None => 0,
         }
+    }
+
+    /// Take every extent out of a room with no page in use, its lowest too
+    fn release_all_empty(&self, pages: &RoomPages) -> usize {
+        let mut given = self.release_down_to(pages, 0);
+        if self.committed() > 0
+            && let Some(extent) = self.take_extent_if_empty(pages, 0)
+            && self.read_slots.is_none()
+        {
+            given += self.give_back_extent(extent);
+        }
+        given
     }
 
     /// Take empty extents out, highest first, until the room holds no more than this many bytes or none is empty
@@ -826,10 +860,21 @@ impl PoolRoom {
 
     /// Take the highest empty ready extent past the first out of the ready set, under the page lock
     fn take_empty_extent(&self, pages: &RoomPages) -> Option<usize> {
-        let mut state = hold(&pages.state);
+        let state = hold(&pages.state);
         // the page lock holds every taker and giver of pages off, and an extent leaves the ready set only under it or under the
         // growing lock, which release_above holds for a room with no pages
         let extent = (1..self.extent_count).rev().find(|&extent| self.ready.has(extent, Ordering::Acquire) && state.in_use[extent] == 0)?;
+        Some(self.take_extent_held(pages, state, extent))
+    }
+
+    /// Take one extent out when it is ready and holds no page in use
+    fn take_extent_if_empty(&self, pages: &RoomPages, extent: usize) -> Option<usize> {
+        let state = hold(&pages.state);
+        (extent < self.extent_count && self.ready.has(extent, Ordering::Acquire) && state.in_use[extent] == 0).then(|| self.take_extent_held(pages, state, extent))
+    }
+
+    /// Take an extent out of the ready set under the page lock
+    fn take_extent_held(&self, pages: &RoomPages, mut state: MutexGuard<'_, PageState>, extent: usize) -> usize {
         state.heads[extent] = NO_ROOM_PAGE;
         state.fresh[extent] = 0;
         state.has_free[extent / 64] &= !(1 << (extent % 64));
@@ -847,7 +892,7 @@ impl PoolRoom {
             None => self.take_ready(extent),
         }
         pages.publish(&state);
-        Some(extent)
+        extent
     }
 
     /// Give an extent no longer ready back to the kernel. No page in it is in use, a pool that reads under its own lock never
@@ -1295,6 +1340,43 @@ mod tests {
         PoolRoom::grow_rooms(&[Arc::clone(&hungry), Arc::clone(&other)], &mut host_left);
         assert!(hungry.committed() > hungry_before && !hungry.is_short(), "the first room got no step");
         assert!(other.committed() > other_before && !other.is_short(), "the first room's second step took the other room's first");
+    }
+
+    // a room emptied when idle with no page in use gives every extent back after the decay, its lowest too, and a take that then
+    // finds no page asks for a step the job's next pass brings in
+    #[test]
+    fn an_empty_room_trims_to_nothing_and_grows_back_when_asked() {
+        let page = page_bytes();
+        let room = PoolRoom::reserve_paged(ByteCount(256 * page as u64), ByteCount(256 * page as u64), page).expect("reserve").emptied_when_idle();
+        let taken: Vec<u32> = (0..8).map(|_page| room.take_page().expect("take")).collect();
+        for number in taken {
+            room.give_page(number);
+        }
+        assert_eq!(room.used(), 0);
+        assert_eq!(room.release_idle(1), 0);
+        assert!(room.release_idle(1 + DECAY_NANOS) > 0, "the empty room gave nothing back");
+        assert_eq!(room.committed(), 0, "the empty room kept an extent");
+        assert!(room.take_page().is_none(), "a page came from a room with nothing in memory");
+        room.note_wanted();
+        assert!(room.next_step(room.used()).is_some(), "the take that found no page asked for no step");
+        assert!(room.grow_step(&mut u64::MAX.clone()).expect("grow"), "the job's pass grew nothing");
+        assert!(room.take_page().is_some(), "the step brought no page in");
+    }
+
+    // any other room with no page in use keeps its lowest extent through an idle trim, since its taker meets a refused page as a
+    // full room, and its next take finds a page at once
+    #[test]
+    fn an_empty_room_that_cant_wait_keeps_its_lowest_extent() {
+        let page = page_bytes();
+        let room = PoolRoom::reserve_paged(ByteCount(256 * page as u64), ByteCount(256 * page as u64), page).expect("reserve");
+        let taken: Vec<u32> = (0..8).map(|_page| room.take_page().expect("take")).collect();
+        for number in taken {
+            room.give_page(number);
+        }
+        assert_eq!(room.release_idle(1), 0);
+        let _given = room.release_idle(1 + DECAY_NANOS);
+        assert_eq!(room.committed(), room.extent(), "the empty room gave its lowest extent back");
+        assert!(room.take_page().is_some(), "the first take after the trim found no page");
     }
 
     // an idle trim that pages left in every other extent stop short of the use and an extent leaves the room trimmed. Fill into it

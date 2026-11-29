@@ -285,6 +285,10 @@ impl<Backend: Io> SealJob<Backend> {
         self.phase = SealPhase::Idle;
         self.volume().sealing.store(NO_SEAL, Ordering::Release);
         self.volume().seals_done.fetch_add(1, Ordering::AcqRel);
+        // an entering a due seal held off may start now
+        if let Some(task) = self.state.row_task.get() {
+            task.wake();
+        }
         // each seal can take a column's overlap past the bound
         self.volume().wants_compaction.store(true, Ordering::Release);
         self.volume().is_over_bound.store(true, Ordering::Release);

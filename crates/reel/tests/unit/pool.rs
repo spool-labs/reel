@@ -312,3 +312,26 @@ fn a_buffer_taken_back_leaves_its_neighbours_bytes() {
     let after = &memory[start + length..(start + length).next_multiple_of(page).min(memory.len())];
     assert!(before.iter().chain(after).all(|byte| *byte == 0xAB), "a take-back wrote into the bytes its buffer's pages share with neighbours");
 }
+
+// probe: the scan in a caller's own slot is gone, as the reserve job's sweep leaves it when it passes that slot, so the caller takes
+// one from another slot. Given back, that scan must sit in the caller's own slot, so the next take finds it at the first look. Left
+// where it was found, every later take walks the slots between, a lock each
+#[test]
+fn probe_a_scan_taken_from_another_slot_comes_home() {
+    use reel::engine::caller_activity::thread_slot;
+    use reel::engine::scan_pool::ScanPool;
+    use reel::engine::scan_state::ScanState;
+
+    let pool = ScanPool::new((0..8).map(|_scan| ScanState::new(8, 2)).collect());
+    let home = thread_slot() % pool.len();
+    let own = pool.take().expect("the caller's own scan");
+    assert_eq!(own.pool_slot, home, "the first take came from another slot");
+    // with its own scan away the caller takes the next one, uses it and gives it back
+    let other = pool.take().expect("a scan from another slot");
+    pool.give_back(other);
+    let again = pool.take().expect("the scan given back");
+    let walked = (again.pool_slot + pool.len() - home) % pool.len();
+    assert_eq!(walked, 0, "the scan given back sits {walked} slots past the caller's own, so every take walks that far");
+    pool.give_back(again);
+    pool.give_back(own);
+}

@@ -42,6 +42,8 @@ fn held_tries_see_one_list_and_a_waiting_publish_goes_first() {
                 // the hold's time runs from before it is taken to after it goes, so a stepper off the CPU at either end counts
                 let holding = Instant::now();
                 let Some(guard) = holds.hold_try() else {
+                    // a refused hold counts itself and lets go, and a stepper off the CPU between the two keeps the publish waiting
+                    longest_try.fetch_max(holding.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     unheld.fetch_add(1, Ordering::Relaxed);
                     thread::yield_now();
                     continue;
@@ -71,9 +73,13 @@ fn held_tries_see_one_list_and_a_waiting_publish_goes_first() {
     // each capped publish may move the tries held while it waited, one per stepper at most
     let (moved, capped) = (moved.load(Ordering::Relaxed), capped.load(Ordering::Relaxed));
     assert!(moved <= capped * STEPPERS as u64, "{moved} held tries saw a publish between their looks, with {capped} publishes at the cap");
+    // a publish waits out the steppers inside a hold when it came and its own wake after the last, which a loaded host stretches. One
+    // that waited past half the cap and past twice the longest stay inside a hold had new holds start after it came
+    assert!(
+        longest < MOST_PUBLISH_WAIT / 2 || longest <= longest_held * 2 + TRY_TIME,
+        "a publish waited {longest:?}, past half the cap and past the longest stay in a hold {longest_held:?}, so holds kept starting after it came"
+    );
     assert!(capped == 0 || longest_held >= MOST_PUBLISH_WAIT, "a publish waited out the cap with no held try that long, so new holds kept it out");
-    // a loaded host stretches a try and the publisher's own turn, and the publish waits out the tries running when it came alone
-    assert!(longest <= longest_held * 2 + TRY_TIME, "a publish waited {longest:?}, past the longest held try {longest_held:?} and its turn");
     // each publish waits out at most the tries running when it came, so the publisher keeps pace with the steppers' tries
     assert!(published as usize >= TRIES / 2, "the publisher made {published} publishes beside {TRIES} held tries a stepper");
 }

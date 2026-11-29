@@ -77,6 +77,22 @@ impl BlockLookups {
         ByteCount((self.keys.capacity() + lookups + self.candidates.capacity() * size_of::<BlockCandidate>()) as u64)
     }
 
+    /// Give the room back while its owner is idle, and return the bytes given. Each walk block clears the lists first
+    pub fn give_back_idle(&mut self) -> usize {
+        self.clear();
+        self.candidates.clear();
+        crate::pool_room::give_back_list(self.keys.as_mut_ptr(), 0, self.keys.capacity())
+            + crate::pool_room::give_back_list(self.lookups.as_mut_ptr(), 0, self.lookups.capacity())
+            + crate::pool_room::give_back_list(self.candidates.as_mut_ptr(), 0, self.candidates.capacity())
+    }
+
+    /// Bring the room given back into memory again on this thread
+    pub fn take_back_idle(&mut self) -> std::io::Result<()> {
+        crate::pool_room::take_back_list(self.keys.as_mut_ptr(), 0, self.keys.capacity())?;
+        crate::pool_room::take_back_list(self.lookups.as_mut_ptr(), 0, self.lookups.capacity())?;
+        crate::pool_room::take_back_list(self.candidates.as_mut_ptr(), 0, self.candidates.capacity())
+    }
+
     /// Start a walk block over
     pub fn clear(&mut self) {
         self.keys.clear();

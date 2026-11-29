@@ -71,6 +71,18 @@ impl<Backend: Io> EngineState<Backend> {
         if batch.mark().is_some() && batch_mark(batch, &plan).is_none() {
             volume.marks_dropped.fetch_add(1, Ordering::Relaxed);
         }
+        // a large value for a compressed column waits for shares a quiet spell gave back before the batch takes anything, and only
+        // after a quiet spell does the batch look for one
+        if self.idle_shares.is_idle.load(Ordering::Acquire)
+            && let Some(bytes) = (0..batch.len())
+                .filter_map(|index| match batch.operation(index) {
+                    Some(BatchOperation::Put { column, value, .. }) => self.column(column).ok().filter(|info| info.codec == Codec::Lz4).map(|_info| value.len()),
+                    _ => None,
+                })
+                .max()
+        {
+            self.wait_for_idle_shares(Codec::Lz4, bytes);
+        }
         self.draw_ration(volume, plan.rows)?;
         if !volume.covers.hold(plan.covers) {
             return Err(StoreError::RangeDeletesFull { volume: volume.id });

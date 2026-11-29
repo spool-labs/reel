@@ -65,6 +65,19 @@ impl SealWalk {
         ByteCount((self.runs.capacity() * size_of::<WalkRun>() + keys) as u64)
     }
 
+    /// Give the runs' key buffers back while no seal walks, and return the bytes given. `start` clears each run's keys
+    pub fn give_back_idle(&mut self) -> usize {
+        self.runs.iter_mut().map(|run| crate::pool_room::give_back_list(run.keys.as_mut_ptr(), 0, run.keys.capacity())).sum()
+    }
+
+    /// Bring the key buffers given back into memory again on this thread, before the next walk's start
+    pub fn take_back_idle(&mut self) -> std::io::Result<()> {
+        for run in &mut self.runs {
+            crate::pool_room::take_back_list(run.keys.as_mut_ptr(), 0, run.keys.capacity())?;
+        }
+        Ok(())
+    }
+
     /// Allocate the merge's buffers
     pub fn new() -> Self {
         let mut runs = Vec::with_capacity(SHARD_COUNT);

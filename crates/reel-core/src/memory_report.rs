@@ -69,6 +69,8 @@ pub struct MemoryReport {
     pub pool_committed: ByteCount,
     /// Bytes of the compress shares' pages the ladder gave back, out of compress_buffers and held until they come back
     pub compress_given_back: ByteCount,
+    /// Bytes of the jobs' own buffers given back for a quiet spell, out of footer_space and compaction until each job's next work
+    pub job_buffers_given: ByteCount,
     /// Bytes the lists that grow with their segments hold in memory now, which they map apart from the allocator. The block indexes
     /// and the segment table count them too
     pub list_committed: ByteCount,

@@ -1656,6 +1656,7 @@ fn merge_ahead_of_a_walk_target() {
         compactions: vec![CompactJob::new(Arc::clone(state), 0)],
         filters: Vec::new(),
         last: 0,
+        idle_since: None,
     };
     assert!(planner.walks[0].pick_target());
     state.volumes[0].wants_compaction.store(true, Ordering::Release);
@@ -2516,6 +2517,9 @@ fn seat_lock_is_held_for_a_swap() {
         rewrite: None,
         seat: (0, 0),
         is_io_idle: true,
+        idle_since: None,
+        given: 0,
+        is_given: false,
     };
     // the planner claims and leaves the populate to the worker: the first step maps the region and opens the output, and the steps
     // after it read
@@ -5314,10 +5318,11 @@ fn a_reopen_commits_lines_for_its_segments() {
         let _number = seal(&store, &io);
     }
     let before = lines(&store);
-    // held counts the lists by what they hold now: past the pools and the lists, it stays the heap fixed at open
+    // held counts the lists by what they hold now: past the pools and the lists, it stays the heap fixed at open less what the idle
+    // give-backs have handed back
     let fixed = |store: &Store| {
         let memory = store.memory_report();
-        memory.memory_held.0 - memory.pool_committed.0 - memory.list_committed.0
+        memory.memory_held.0 - memory.pool_committed.0 - memory.list_committed.0 + memory.compress_given_back.0 + memory.job_buffers_given.0
     };
     let grown = store.memory_report();
     assert_eq!(fixed(&store), store.state.fixed_heap.load(Ordering::Acquire), "held left the lists out");

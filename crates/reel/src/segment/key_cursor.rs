@@ -155,6 +155,25 @@ impl<File: Clone> KeyCursor<File> {
         CursorAnswer::Window { file: &held.file, place_base: held.place_base, window }
     }
 
+    /// Give the room back while its owner is idle: the runs' room, the lines and the map. Only a released cursor gives anything, and
+    /// an entry the map reads after the give-back is stale or zero, while every stamp is past zero, so no line is read before a run
+    /// fills it again. Return the bytes given
+    pub fn give_back_idle(&mut self) -> usize {
+        if !self.held.is_empty() {
+            return 0;
+        }
+        crate::pool_room::give_back_list(self.held.as_mut_ptr(), 0, self.held.capacity())
+            + crate::pool_room::give_back_list(self.lines.as_mut_ptr(), 0, self.lines.capacity())
+            + crate::pool_room::give_back_list(self.map.as_mut_ptr(), 0, self.map.capacity())
+    }
+
+    /// Bring the room given back into memory again on this thread
+    pub fn take_back_idle(&mut self) -> std::io::Result<()> {
+        crate::pool_room::take_back_list(self.held.as_mut_ptr(), self.held.len(), self.held.capacity())?;
+        crate::pool_room::take_back_list(self.lines.as_mut_ptr(), 0, self.lines.capacity())?;
+        crate::pool_room::take_back_list(self.map.as_mut_ptr(), 0, self.map.capacity())
+    }
+
     /// Let go of every pin, at the end of a walk block or merge step
     pub fn release(&mut self, table: &SegmentTable<File>) {
         for held in &self.held {

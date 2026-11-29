@@ -583,6 +583,17 @@ impl RangeCovers {
         pool.order = order;
     }
 
+    /// Note every cover of a segment as sealed in one pass, once its synced footer holds them all
+    pub fn mark_segment_sealed(&self, segment: SegmentNumber) {
+        let mut pool = self.write();
+        let order = mem::take(&mut pool.order);
+        for slot in &order {
+            let fields = &mut pool.slots[*slot as usize];
+            fields.set_when(COVER_SEALED, fields.segment == segment);
+        }
+        pool.order = order;
+    }
+
     /// Note one cover as sealed, found by its place, once a synced footer holds it
     pub fn mark_sealed(&self, place: WritePlace) {
         let mut pool = self.write();

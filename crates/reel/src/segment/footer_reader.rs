@@ -143,6 +143,20 @@ impl FooterReader {
     }
 
     /// Read the heap these buffers hold
+    /// Give the buffers' pages back while the pool holds the reader away, and return the bytes. Each use reads its tail, block and
+    /// filter in before it looks at them
+    pub fn give_back_pages(&mut self) -> usize {
+        self.candidates.clear();
+        let candidates = crate::pool_room::give_back_list(self.candidates.as_mut_ptr(), 0, self.candidates.capacity());
+        candidates + [&mut self.tail, &mut self.block, &mut self.filter, &mut self.key].into_iter().map(|buffer| crate::pool_room::give_back_list(buffer.as_mut_ptr(), 0, buffer.capacity())).sum::<usize>()
+    }
+
+    /// Bring the buffers' pages back into memory on this thread, and return the bytes
+    pub fn take_back_pages(&mut self) -> usize {
+        let candidates = crate::pool_room::take_back_whole(self.candidates.as_mut_ptr(), self.candidates.capacity());
+        candidates + [&mut self.tail, &mut self.block, &mut self.filter, &mut self.key].into_iter().map(|buffer| crate::pool_room::take_back_whole(buffer.as_mut_ptr(), buffer.capacity())).sum::<usize>()
+    }
+
     pub fn heap_bytes(&self) -> ByteCount {
         let total = self.tail.capacity() + self.block.capacity() + self.filter.capacity() + self.key.capacity();
         ByteCount(total as u64)

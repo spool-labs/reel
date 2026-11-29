@@ -95,6 +95,17 @@ impl RowGroupBuffer {
         ByteCount(self.bytes.capacity() as u64)
     }
 
+    /// Give the buffer's pages back while the pool holds the group away, emptied, and return the bytes
+    pub fn give_back_pages(&mut self) -> usize {
+        self.clear();
+        crate::pool_room::give_back_list(self.bytes.as_mut_ptr(), 0, self.bytes.capacity())
+    }
+
+    /// Bring the buffer's pages back into memory on this thread, and return the bytes
+    pub fn take_back_pages(&mut self) -> usize {
+        crate::pool_room::take_back_whole(self.bytes.as_mut_ptr(), self.bytes.capacity())
+    }
+
     /// Check whether the group holds no rows
     pub fn is_empty(&self) -> bool {
         self.row_count == 0

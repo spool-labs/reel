@@ -39,6 +39,8 @@ pub struct Planner<Backend: Io> {
     pub compactions: Vec<CompactJob<Backend>>,
     pub filters: Vec<FilterLoader<Backend>>,
     pub last: usize,
+    /// When the planner last found nothing to do with no deadline ahead, for the walks' idle give-back
+    pub idle_since: Option<Nanoseconds>,
 }
 
 impl<Backend: Io> Planner<Backend> {
@@ -108,6 +110,39 @@ pub fn is_sealing<File>(segment: &OpenSegment<File>) -> bool {
 impl<Backend: Io> Job for Planner<Backend> {
     fn step(&mut self) -> JobStep {
         let now = self.state.io.now();
+        match self.step_units(now) {
+            // a planner standing aside for a seal has a walk waiting, and only one with nothing pending is quiet
+            JobStep::Idle if (0..self.walks.len()).all(|index| self.state.pending_walks(index) == 0) => self.step_idle(now),
+            step => {
+                self.idle_since = None;
+                step
+            },
+        }
+    }
+}
+
+impl<Backend: Io> Planner<Backend> {
+    /// Sleep until the decay passes with nothing to do, then give every target-less walk's counter buffers back and sleep until
+    /// woken. A walk takes its buffers back on this thread before it counts its next block
+    fn step_idle(&mut self, now: Nanoseconds) -> JobStep {
+        #[cfg(feature = "test-hooks")]
+        if crate::engine::reserve_job::IDLE_GIVE_BACK_OFF.load(Ordering::Acquire) {
+            return JobStep::Idle;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        let deadline = Nanoseconds(since.0 + crate::pool_room::decay_nanos());
+        if now < deadline {
+            self.state.note_idle_deadline(deadline);
+            return JobStep::Idle;
+        }
+        for walk in &mut self.walks {
+            walk.give_back_counter();
+        }
+        JobStep::Idle
+    }
+
+    /// Run the next unit of whichever volume's turn it is
+    fn step_units(&mut self, now: Nanoseconds) -> JobStep {
         // every decision this step makes, each lane's pick and the walk's cap among them, reads the load worked out here once
         let state = Arc::clone(&self.state);
         for volume in state.volumes.iter() {

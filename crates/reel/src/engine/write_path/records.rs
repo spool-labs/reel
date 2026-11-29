@@ -27,6 +27,11 @@ thread_local! {
     /// Makes a put on this thread read the shares' flag as down, as one that read it just before the job raised it would
     pub static STALE_SHARES_FLAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+/// The longest one wait for the shares to come back runs, as a slot wait does
+pub const SHARE_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+/// Waits a large put takes for the shares before it stores its value as written, a second in all
+pub const MOST_SHARE_WAITS: usize = 100;
+
 use crate::record::record_check::RecordIdentity;
 use crate::record::record_encoder::{PlainRecord, RecordEncoder, RecordShape, write_parts_range};
 use crate::record::record_head::{SMALL_HEAD_BYTES, plain_length};
@@ -48,6 +53,7 @@ impl<Backend: Io> EngineState<Backend> {
         check_value_size(volume, value)?;
         self.note_value(column, &info, value);
         check_writable(volume)?;
+        self.wait_for_idle_shares(info.codec, value.len());
         self.draw_ration(volume, RowCount(1))?;
 
         let write = ValueWrite {
@@ -352,6 +358,28 @@ impl<Backend: Io> EngineState<Backend> {
         landed
     }
 
+    /// Wait while the job brings back the compress shares a quiet spell gave back, before a put with a large value for a compressed
+    /// column takes an encoder, its ration or a claim, so other writers never queue behind the wait. Shares pressure took stay away,
+    /// and so do shares the job couldn't bring back in the waits a put takes, and the value goes as written then
+    pub fn wait_for_idle_shares(&self, codec: Codec, value_bytes: usize) {
+        let idle = &self.idle_shares;
+        if codec != Codec::Lz4 || value_bytes <= CHUNK_BYTES || !idle.is_idle.load(Ordering::Acquire) {
+            return;
+        }
+        for _wait in 0..MOST_SHARE_WAITS {
+            let seen = idle.line.seen();
+            if !self.are_shares_given.load(Ordering::Acquire) || !idle.is_idle.load(Ordering::Acquire) {
+                return;
+            }
+            idle.is_wanted.store(true, Ordering::Release);
+            if let Some(task) = self.reserve_task.get() {
+                task.wake();
+            }
+            idle.waits.fetch_add(1, Ordering::Relaxed);
+            self.io.wait_on(&idle.line, seen, SHARE_WAIT);
+        }
+    }
+
     /// Lay a value out with the shares it may need, which the caller gives back once the record is written
     pub fn encode_value(
         &self,
@@ -364,11 +392,13 @@ impl<Backend: Io> EngineState<Backend> {
         if codec == Codec::Lz4 && value.len() as u64 > self.sizing.lz4_stored_limit.0 {
             return Err(StoreError::ValueTooLarge { length: ByteCount(value.len() as u64), limit: self.sizing.lz4_stored_limit });
         }
-        // while the ladder has the shares given back a large value is stored as written: its record says so, and it takes no share
-        let are_given = self.are_shares_given.load(Ordering::Acquire);
+        // while the shares are given back a large value is stored as written: its record says so, and it takes no share. A put waited
+        // for shares a quiet spell gave back before it took anything, so only pressure or a wait that ran out lands here
+        let is_large = codec == Codec::Lz4 && value.len() > CHUNK_BYTES;
+        let are_given = is_large && self.are_shares_given.load(Ordering::Acquire);
         #[cfg(feature = "test-hooks")]
         let are_given = are_given && !STALE_SHARES_FLAG.with(std::cell::Cell::get);
-        let mut codec = if codec == Codec::Lz4 && value.len() > CHUNK_BYTES && are_given { Codec::None } else { codec };
+        let mut codec = if is_large && are_given { Codec::None } else { codec };
         let mut is_taken = encoder.take_shares(&self.stored_shares, codec, value);
         // a put that read the flag down just before the ladder raised it can take a share the ladder handed back. That share holds
         // no length, so no write reaches its pages, and the value is stored as written in its place
@@ -380,6 +410,9 @@ impl<Backend: Io> EngineState<Backend> {
         let shape = is_taken
             .then(|| encoder.encode(identity, codec, value))
             .flatten();
+        if shape.is_some() && is_large && codec == Codec::Lz4 {
+            self.idle_shares.compressed.fetch_add(1, Ordering::Relaxed);
+        }
         shape.ok_or_else(|| {
             encoder.give_shares(&self.stored_shares);
             StoreError::ValueTooLarge {

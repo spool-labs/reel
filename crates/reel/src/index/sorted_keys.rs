@@ -272,6 +272,14 @@ impl PartTree {
 }
 
 impl KeyBatch {
+    /// Give back the room past the batch's keys, entries and held values, or bring it back into memory on this thread, and
+    /// return the bytes
+    pub fn move_spare(&mut self, is_give: bool) -> usize {
+        crate::pool_room::move_spare(&mut self.keys, is_give) + crate::pool_room::move_spare(&mut self.entries, is_give) + crate::pool_room::move_spare(&mut self.held, is_give)
+    }
+}
+
+impl KeyBatch {
     /// Allocate a batch with room for this many entries of keys this wide, every page of it written, since a scan fills it later
     pub fn new(width: usize, most: usize) -> Self {
         Self {

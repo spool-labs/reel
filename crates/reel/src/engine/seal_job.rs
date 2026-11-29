@@ -119,6 +119,11 @@ pub struct SealJob<Backend: Io> {
     pub is_summarized: bool,
     /// Rows of a sorted column waiting to go into its index together, a key's newest in this segment each
     pub sorted_run: SortedRun,
+    /// When the job last found no segment to seal, and the bytes of its buffers it gave back for the quiet spell since
+    pub idle_since: Option<Nanoseconds>,
+    pub given: Option<u64>,
+    /// A cover's record failed to read this seal, so the footer leaves it out
+    pub has_unread_cover: bool,
 }
 
 impl<Backend: Io> SealJob<Backend> {
@@ -151,7 +156,52 @@ impl<Backend: Io> SealJob<Backend> {
             columns_listed: 0,
             is_summarized: false,
             sorted_run: SortedRun::new(sorted_width),
+            idle_since: None,
+            given: None,
+            has_unread_cover: false,
         }
+    }
+
+    /// Sleep until the decay passes with no segment to seal, then give the writer's and the walk's buffers and the sorted run's
+    /// spare room back and sleep until woken
+    pub fn step_idle(&mut self) -> JobStep {
+        #[cfg(feature = "test-hooks")]
+        if crate::engine::reserve_job::IDLE_GIVE_BACK_OFF.load(Ordering::Acquire) {
+            return JobStep::Idle;
+        }
+        if self.given.is_some() {
+            return JobStep::Idle;
+        }
+        let now = self.state.io.now();
+        let since = *self.idle_since.get_or_insert(now);
+        let deadline = Nanoseconds(since.0 + crate::pool_room::decay_nanos());
+        if now < deadline {
+            self.state.note_idle_deadline(deadline);
+            return JobStep::Idle;
+        }
+        let run = &mut self.sorted_run;
+        let given = self.writer.give_back_idle()
+            + self.walk.give_back_idle()
+            + crate::pool_room::give_back_list(run.keys.as_mut_ptr(), run.keys.len(), run.keys.capacity())
+            + crate::pool_room::give_back_list(run.entries.as_mut_ptr(), run.entries.len(), run.entries.capacity());
+        self.state.job_buffers_given.fetch_add(given as u64, Ordering::AcqRel);
+        self.given = Some(given as u64);
+        JobStep::Idle
+    }
+
+    /// Bring the buffers a quiet spell gave back into memory again on this thread, before a seal uses them
+    pub fn take_back_idle(&mut self) {
+        self.idle_since = None;
+        let Some(given) = self.given.take() else {
+            return;
+        };
+        let run = &mut self.sorted_run;
+        let _writer = self.writer.take_back_idle();
+        let _walk = self.walk.take_back_idle();
+        let _keys = crate::pool_room::take_back_list(run.keys.as_mut_ptr(), run.keys.len(), run.keys.capacity());
+        let _entries = crate::pool_room::take_back_list(run.entries.as_mut_ptr(), run.entries.len(), run.entries.capacity());
+        self.state.job_buffers_given.fetch_sub(given, Ordering::AcqRel);
+        self.state.job_buffer_takes.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Read the job's volume
@@ -299,6 +349,7 @@ impl<Backend: Io> SealJob<Backend> {
         // a read that began before this count can't fill the spot cache behind the walk
         self.volume().handovers.fetch_add(1, Ordering::AcqRel);
         self.last_column = None;
+        self.has_unread_cover = false;
         self.walk.start(&self.state.index, target.slot);
         self.volume().between_walk_load_and_note();
         self.column = None;
@@ -369,6 +420,7 @@ impl<Backend: Io> SealJob<Backend> {
                     Err(error) => return Err(error),
                 };
                 if !is_whole {
+                    self.has_unread_cover = true;
                     self.state.damage_whole(self.volume, target.number);
                     self.has_unsaved_damage = true;
                     self.walk.advance(&self.state.index, shard);
@@ -454,10 +506,15 @@ impl<Backend: Io> SealJob<Backend> {
             self.has_unsaved_damage = false;
         }
         let totals = self.writer.finish(&target.data, target.number, target.data_end, &self.ranges, state.record_key, &[])?;
-        // the footer is synced, so a reopen finds the covers it holds whatever happens next. One whose record failed to read stays
-        // out of it, and stays unsealed
+        // the footer is synced, so a reopen finds the covers it holds whatever happens next. A cover a newer one in the segment holds
+        // stays out of the footer and is sealed as the newer one is, so every cover of the segment seals in one pass. One whose
+        // record failed to read stays out and unsealed, so then only the footer's covers seal, one by one
         let covers = &state.volumes[self.volume].covers;
-        let _is_whole = read_covers(&self.ranges, target.number, |cover| covers.mark_sealed(cover.place));
+        if self.has_unread_cover {
+            let _is_whole = read_covers(&self.ranges, target.number, |cover| covers.mark_sealed(cover.place));
+        } else {
+            covers.mark_segment_sealed(target.number);
+        }
         self.totals = Some(totals);
         self.end_step(|steps| &steps.footer);
         self.phase = SealPhase::Installing;
@@ -790,8 +847,9 @@ impl<Backend: Io> Job for SealJob<Backend> {
 
         if self.phase == SealPhase::Idle {
             if !self.pick_target() {
-                return JobStep::Idle;
+                return self.step_idle();
             }
+            self.take_back_idle();
             self.phase = SealPhase::Draining;
         }
 

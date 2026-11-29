@@ -94,6 +94,17 @@ impl RecordReader {
         }
     }
 
+    /// Give the buffers' pages back while the pool holds the reader away, forgetting any record `first` holds, and return the bytes
+    pub fn give_back_pages(&mut self) -> usize {
+        self.forget_front();
+        [&mut self.first, &mut self.page, &mut self.chunk, &mut self.decoded].into_iter().map(|buffer| crate::pool_room::give_back_list(buffer.as_mut_ptr(), 0, buffer.capacity())).sum()
+    }
+
+    /// Bring the buffers' pages back into memory on this thread, and return the bytes
+    pub fn take_back_pages(&mut self) -> usize {
+        [&mut self.first, &mut self.page, &mut self.chunk, &mut self.decoded].into_iter().map(|buffer| crate::pool_room::take_back_whole(buffer.as_mut_ptr(), buffer.capacity())).sum()
+    }
+
     /// Forget any record an earlier read left in `first`, so a read from another file never takes it
     pub fn forget_front(&mut self) {
         self.front = None;

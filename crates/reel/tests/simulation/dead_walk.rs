@@ -547,6 +547,7 @@ fn turn_with(seed: Seed) {
         compactions: vec![CompactJob::new(store.state.clone(), 0), CompactJob::new(store.state.clone(), 1)],
         filters: Vec::new(),
         last: 0,
+        idle_since: None,
     };
 
     assert_eq!(land_block(&mut planner, &io), JobStep::Worked);
@@ -662,6 +663,7 @@ fn stands_aside_for_seals() {
         compactions: vec![CompactJob::new(store.state.clone(), 0)],
         filters: Vec::new(),
         last: 0,
+        idle_since: None,
     };
     assert!(!planner.is_seal_first());
 

@@ -115,6 +115,126 @@ fn any_count_same_store() {
     assert_eq!(contents(4), none);
 }
 
+// a worker idle for the decay gives its counter's buffers back, and takes them back on its own thread at its next block, which
+// counts as before
+#[test]
+fn idle_workers_give_their_buffers_back() {
+    let io = SimulatedIo::new(Seed(3));
+    let threads = ThreadCounts { maintenance_workers: Some(2), ..ThreadCounts::default() };
+    let store: Store = ReelStore::open(io.clone(), &config(threads)).expect("open");
+    let write_round = |round: u64| {
+        for number in 0..KEYS {
+            store.put(COLUMN, format!("key-{number:04}").as_bytes(), format!("value-{round}").as_bytes()).expect("put");
+        }
+        store.seal_now();
+        settle(&io);
+    };
+    write_round(0);
+    write_round(1);
+    assert_eq!(store.memory_report().job_buffers_given.0, 0, "a busy worker gave its buffers back");
+    for _second in 0..2 * reel::pool_room::DECAY_NANOS / 1_000_000_000 {
+        io.advance_clock(Nanoseconds(1_000_000_000));
+        settle(&io);
+    }
+    let given = store.memory_report().job_buffers_given.0;
+    assert!(given > 0, "the idle workers kept their buffers");
+    let takes = store.state.job_buffer_takes.load(Ordering::Acquire);
+    write_round(2);
+    write_round(3);
+    assert!(store.state.job_buffer_takes.load(Ordering::Acquire) > takes, "no worker took its buffers back for its next block");
+    let mut value = Vec::new();
+    for number in 0..KEYS {
+        assert!(store.get(COLUMN, format!("key-{number:04}").as_bytes(), &mut value).expect("get") && value == b"value-3", "key {number} read back wrong");
+    }
+    store.close().expect("close");
+}
+
+// with no workers the walk counts its blocks itself: the seal job and the walk give their buffers back after the decay, and the
+// next seal and walk take them back on their own threads and run as before
+#[test]
+fn idle_seal_and_walk_give_their_buffers_back() {
+    let io = SimulatedIo::new(Seed(4));
+    let store: Store = ReelStore::open(io.clone(), &config(reel::config::NO_WORKERS)).expect("open");
+    let write_round = |round: u64| {
+        for number in 0..KEYS {
+            store.put(COLUMN, format!("key-{number:04}").as_bytes(), format!("value-{round}").as_bytes()).expect("put");
+        }
+        store.seal_now();
+        settle(&io);
+    };
+    write_round(0);
+    let seals = store.state.volumes[0].seals_done.load(Ordering::Acquire);
+    for _second in 0..2 * reel::pool_room::DECAY_NANOS / 1_000_000_000 {
+        io.advance_clock(Nanoseconds(1_000_000_000));
+        settle(&io);
+    }
+    let given = store.memory_report().job_buffers_given.0;
+    assert!(given > 1024 * 1024, "the idle seal and walk kept their buffers: {given} B given");
+    let takes = store.state.job_buffer_takes.load(Ordering::Acquire);
+    write_round(1);
+    assert!(store.state.volumes[0].seals_done.load(Ordering::Acquire) > seals, "no seal ran after the quiet spell");
+    assert!(store.state.job_buffer_takes.load(Ordering::Acquire) >= takes + 2, "the seal and the walk didn't both take their buffers back");
+    let mut value = Vec::new();
+    for number in 0..KEYS {
+        assert!(store.get(COLUMN, format!("key-{number:04}").as_bytes(), &mut value).expect("get") && value == b"value-1", "key {number} read back wrong");
+    }
+    store.close().expect("close");
+}
+
+// after a quiet spell the read buffer pools keep what the spell had in use and one spare, and send the rest away with their pages
+// given back. A get finds the spare and waits for nothing, and a take of every buffer waits once for the job to bring them back
+#[test]
+fn quiet_pools_send_spare_buffers_away() {
+    let io = SimulatedIo::new(Seed(5));
+    let store: Store = ReelStore::open(io.clone(), &config(reel::config::NO_WORKERS)).expect("open");
+    for number in 0..KEYS {
+        store.put(COLUMN, format!("key-{number:04}").as_bytes(), b"value").expect("put");
+    }
+    store.seal_now();
+    settle(&io);
+    let state = &store.state;
+    let readers = state.record_readers.item_count();
+    assert!(readers >= 2, "the store has {readers} record readers");
+    for _second in 0..3 * reel::pool_room::DECAY_NANOS / 1_000_000_000 {
+        io.advance_clock(Nanoseconds(1_000_000_000));
+        settle(&io);
+    }
+    assert_eq!(state.record_readers.away_count(), readers - 1, "the quiet pool kept more than one spare");
+    assert!(state.footer_readers.away_count() > 0, "the quiet footer readers stayed");
+    let given = store.memory_report().job_buffers_given.0;
+    assert!(given > 0, "nothing went back");
+    // one get at a time finds the spare
+    let waits = state.record_readers.waits();
+    let mut value = Vec::new();
+    for number in 0..KEYS {
+        assert!(store.get(COLUMN, format!("key-{number:04}").as_bytes(), &mut value).expect("get") && value == b"value", "key {number} read back wrong");
+    }
+    assert_eq!(state.record_readers.waits(), waits, "a get waited with a spare ready");
+    // a take of every reader brings the rest back
+    let mut items = Vec::new();
+    state.record_readers.take_many(readers, &mut items);
+    assert_eq!(items.len(), readers);
+    state.record_readers.give_back_all(&mut items);
+    assert_eq!(state.record_readers.away_count(), 0, "the readers stayed away after a take of all of them");
+    assert!(store.memory_report().job_buffers_given.0 < given, "the held figure kept the readers away");
+    // the scans went away too: one scan finds the spare, and holding every scan at once brings the rest back
+    let scans = state.read_pool.scans.len();
+    assert!(state.read_pool.scans.away_count() > 0, "the quiet scans stayed");
+    let mut held = Vec::new();
+    for _scan in 0..scans {
+        held.push(store.iter_from(COLUMN, b"", Direction::Ascending).expect("scan"));
+    }
+    assert_eq!(state.read_pool.scans.away_count(), 0, "scans stayed away with every scan open");
+    let (mut key, mut value) = (Vec::new(), Vec::new());
+    let mut rows = 0;
+    while held[scans - 1].next_row(&mut key, &mut value).expect("step") == ScanStep::Found {
+        rows += 1;
+    }
+    assert_eq!(rows, KEYS, "a scan brought back read {rows} rows");
+    drop(held);
+    store.close().expect("close");
+}
+
 // a count the budget can't hold is refused, by name
 #[test]
 fn refused_at_open() {

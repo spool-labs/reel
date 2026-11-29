@@ -200,6 +200,33 @@ impl FooterWriter {
         ByteCount(self.builder.heap_bytes().0 + (entries + columns + hashes + buffers + keys) as u64)
     }
 
+    /// Give the writer's buffers back while no segment is being written, and return the bytes given. `start` clears every list
+    /// before the next segment uses it
+    pub fn give_back_idle(&mut self) -> usize {
+        self.builder.give_back_idle()
+            + self.filter.give_back_scratch()
+            + self.hashes.give_back_scratch()
+            + self.entries.give_back_scratch()
+            + self.columns.give_back_scratch()
+            + self.column_keys.give_back_scratch()
+            + self.key_bytes.give_back_scratch()
+            + self.tail.give_back_scratch()
+            + self.index.give_back_scratch()
+    }
+
+    /// Bring the buffers given back into memory again on this thread, before the next segment's start
+    pub fn take_back_idle(&mut self) -> std::io::Result<()> {
+        self.builder.take_back_idle()?;
+        self.filter.take_back_scratch()?;
+        self.hashes.take_back_scratch()?;
+        self.entries.take_back_scratch()?;
+        self.columns.take_back_scratch()?;
+        self.column_keys.take_back_scratch()?;
+        self.key_bytes.take_back_scratch()?;
+        self.tail.take_back_scratch()?;
+        self.index.take_back_scratch()
+    }
+
     /// Read the block lines written so far, for the resident index
     pub fn entries(&self) -> &[BlockEntry] {
         &self.entries

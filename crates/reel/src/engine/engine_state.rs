@@ -118,10 +118,24 @@ pub struct EngineState<Backend: Io> {
     pub free_slots: Mutex<Vec<OpenSlot>>,
     pub encoders: Pool<RecordEncoder>,
     pub stored_shares: Pool<Vec<u8>>,
-    /// Set while the ladder has the compress shares' pages given back, so a large lz4 value is stored as written and takes none
+    /// Set while the compress shares' pages are given back. Under pressure a large lz4 value is stored as written and takes none,
+    /// and after a quiet spell it waits for the job to bring them back
     pub are_shares_given: AtomicBool,
     /// The bytes of the shares' pages given back, which held leaves out
     pub shares_given_bytes: AtomicU64,
+    /// The compress shares' give-back after a quiet spell, and the line a large put waits on while the job brings them back
+    pub idle_shares: IdleShares,
+    /// Bytes of the jobs' own buffers given back for a quiet spell now, which each job takes back on its own thread at its next work
+    pub job_buffers_given: AtomicU64,
+    /// Times a job took its buffers back after a quiet spell, since open
+    pub job_buffer_takes: AtomicU64,
+    /// The soonest time an idle job's quiet spell reaches the decay, which the reserve job's own period watches so it wakes the
+    /// job then, with no deadline of the job's own. u64::MAX while none waits
+    pub idle_deadline: AtomicU64,
+    /// When the pools' current window of use began, at whose end each sends what it didn't use away
+    pub pool_window_since: AtomicU64,
+    /// The line a take waits on while the reserve job brings pooled buffers back
+    pub buffers_line: WakeLine,
     pub batch_rows: Pool<RowGroupBuffer>,
     pub batch_records: Pool<Vec<u8>>,
     pub batch_lengths: Pool<Vec<u32>>,
@@ -542,6 +556,20 @@ impl<Backend: Io> EngineState<Backend> {
         !hold(&self.free_slots).is_empty()
     }
 
+    /// Read the memory the store holds now: the heap measured at open less what the caches, the compress shares and the jobs' own
+    /// buffers have given back, every room's bytes in memory and the lists that grow with the segments. The ladder holds the store
+    /// to its target by this, and the report gives it
+    pub fn held_bytes(&self) -> u64 {
+        let rooms: u64 = self.pool_rooms.iter().map(|room| room.committed() as u64).sum();
+        let given = crate::engine::reserve_job::caches_given_back(self) + self.shares_given_bytes.load(Ordering::Acquire) + self.job_buffers_given.load(Ordering::Acquire);
+        (self.fixed_heap.load(Ordering::Acquire) + rooms + self.lists_in_memory()).saturating_sub(given)
+    }
+
+    /// Note an idle job's quiet spell reaches the decay at this time, so the reserve job wakes it then
+    pub fn note_idle_deadline(&self, deadline: Nanoseconds) {
+        self.idle_deadline.fetch_min(deadline.0, Ordering::AcqRel);
+    }
+
     /// Give a slot back once nothing uses it
     pub fn free_slot(&self, slot: OpenSlot) {
         hold(&self.free_slots).push(slot);
@@ -860,7 +888,7 @@ impl<Backend: Io> EngineState<Backend> {
             pools_short: self.pool_rooms.iter().filter(|room| room.is_short()).count(),
             pool_given_back: ByteCount(self.pool_rooms.iter().map(|room| room.given_back()).sum()),
             memory_target: ByteCount(self.memory_target.load(Ordering::Acquire)),
-            memory_held: ByteCount(self.fixed_heap.load(Ordering::Acquire) + self.pool_rooms.iter().map(|room| room.committed() as u64).sum::<u64>() + self.lists_in_memory()),
+            memory_held: ByteCount(self.held_bytes()),
             is_under_pressure: self.is_under_pressure.load(Ordering::Acquire),
             is_target_short: self.is_target_short.load(Ordering::Acquire),
             pressure_source: self.pressure_source.get().copied().unwrap_or_default(),
@@ -870,6 +898,7 @@ impl<Backend: Io> EngineState<Backend> {
             sorted_refills: self.sorted_refills.load(Ordering::Relaxed),
             populate_failures: self.populate_failures.load(Ordering::Relaxed),
             compress_given_back: ByteCount(self.shares_given_bytes.load(Ordering::Acquire)),
+            job_buffers_given: ByteCount(self.job_buffers_given.load(Ordering::Acquire)),
             spot_absent_shards: self.spot.absent_shards() as u64,
             block_absent_shards: (self.row_cache.absent_shards() + self.filter_cache.absent_shards() + self.complete_cache.as_ref().map_or(0, BlockCache::absent_shards)) as u64,
             cache_shards_given: self.cache_shards_given.load(Ordering::Relaxed),
@@ -1124,5 +1153,52 @@ impl<Backend: Io> EngineState<Backend> {
             volume.dead_bits.spoil_all();
         }
         Ok(loaded)
+    }
+}
+
+/// The compress shares' give-back after a quiet spell. The job counts the large values that took shares, gives the shares back once
+/// the decay passes with none, and brings them back when a large put asks, which waits on the line meanwhile
+#[derive(Debug)]
+pub struct IdleShares {
+    /// Encodes of large lz4 values that took shares since open, which a batch makes twice for a value: once to measure it
+    pub compressed: AtomicU64,
+    /// The count the job saw last, and the time it last moved
+    pub seen: AtomicU64,
+    pub quiet_since: AtomicU64,
+    /// The shares went back for a quiet spell, so a large put waits for them. A give-back for pressure lowers it, and a put stores
+    /// its value as written then
+    pub is_idle: AtomicBool,
+    /// A large put waits for the shares
+    pub is_wanted: AtomicBool,
+    /// The line a waiting put sleeps on, which moves when the shares come back or pressure keeps them away
+    pub line: WakeLine,
+    /// Waits large puts took on the line since open
+    pub waits: AtomicU64,
+}
+
+impl Default for IdleShares {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IdleShares {
+    /// Start with the shares in and nothing counted
+    pub fn new() -> Self {
+        Self {
+            compressed: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
+            quiet_since: AtomicU64::new(0),
+            is_idle: AtomicBool::new(false),
+            is_wanted: AtomicBool::new(false),
+            line: WakeLine::new(),
+            waits: AtomicU64::new(0),
+        }
+    }
+
+    /// Note the shares came back or went to pressure, so a waiting put looks again
+    pub fn end_idle(&self) {
+        self.is_idle.store(false, Ordering::Release);
+        self.line.wake();
     }
 }

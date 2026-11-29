@@ -186,6 +186,8 @@ impl<Backend: Io> EngineState<Backend> {
         let kind = self.longest_walkless_kind.load(Ordering::Relaxed) as usize;
         report.longest_walkless_kind = kind.checked_sub(1).and_then(|at| UNIT_KINDS.get(at)).copied();
         report.record_cache_hits = self.record_cache.hits.total();
+        report.share_waits = self.idle_shares.waits.load(Ordering::Relaxed);
+        report.job_buffer_takes = self.job_buffer_takes.load(Ordering::Relaxed);
         report.record_cache_misses = self.record_cache.misses.total();
         report.record_cache_admits = self.record_cache.admits.total();
         report.record_cache_values = self.record_cache.value_count() as u64;

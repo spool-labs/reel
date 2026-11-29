@@ -629,6 +629,10 @@ pub struct MaintenanceReport {
     pub record_cache_admits: u64,
     /// Values it holds now
     pub record_cache_values: u64,
+    /// Waits large puts took for the compress shares to come back after a quiet spell
+    pub share_waits: u64,
+    /// Times a job took its own buffers back after a quiet spell
+    pub job_buffer_takes: u64,
     /// Walk lookups through the cursor: segments it pinned, runs it copied again, rows it answered, rows it sent to the table
     pub cursor_lookups: [u64; 4],
     /// Merge lookups through the cursor, as above, then merge rows asked outside the merge and rows an unwalked merge settled alone
@@ -787,6 +791,8 @@ impl MaintenanceReport {
             longest_walkless_kind: None,
             record_cache_hits: 0,
             record_cache_misses: 0,
+            share_waits: 0,
+            job_buffer_takes: 0,
             record_cache_admits: 0,
             record_cache_values: 0,
             cursor_lookups: [0; 4],

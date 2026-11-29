@@ -7,7 +7,7 @@ use std::mem::{self, MaybeUninit};
 use std::ops::{Deref, DerefMut};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use reel_core::units::ByteCount;
 
@@ -19,6 +19,9 @@ pub const TOUCH_BYTE: u8 = 0xA5;
 /// Wake lines a pool keeps: a waiter sleeps on its ticket's line and a wake reaches the line of the ticket being served, so a
 /// returned item wakes the caller it is for and, up to this many waiters, no other
 pub const WAKE_LINES: usize = 64;
+
+/// Waits a take makes for the job to bring items back, each as long as the store's short wait, before it waits in line
+pub const MOST_ASKS: usize = 100;
 
 /// Threads take their first look at slots in the order they first came to any pool
 static NEXT_THREAD: AtomicUsize = AtomicUsize::new(0);
@@ -54,6 +57,48 @@ pub struct Pool<Item> {
     passes: AtomicU64,
     wakes: AtomicU64,
     waits: AtomicU64,
+    /// Items whose pages went back for a quiet spell, which no take sees until the job brings them back
+    away: Mutex<Vec<Item>>,
+    away_count: AtomicUsize,
+    /// Items takes waiting on the job ask for, beyond the ones free, which the job brings back with the callers in line
+    asking: AtomicUsize,
+    /// The fewest items free since the job last looked, which tells the most a spell had in use
+    low_free: AtomicUsize,
+    /// What a take that finds too few ready items and some away calls: it asks the job to bring them back and waits once
+    on_short: OnceLock<ShortWake>,
+    /// How an item away comes back, set at the job's first idle step, for a take whose asks the job never answered
+    take_back: OnceLock<fn(&mut Item) -> usize>,
+    /// Items takes brought back themselves after the job left their asks unanswered, which a running store never sees
+    self_brought: AtomicU64,
+    /// Bytes those takes brought back, which the job's next idle step counts as brought
+    self_brought_bytes: AtomicU64,
+}
+
+/// The call a pool makes when a take finds too few ready items and some away: it wakes the job and waits until it brings some back
+/// or a short time passes, through the store's own wait, so a simulation runs the job meanwhile
+pub struct ShortWake(pub crate::pool_room::GrowWake);
+
+impl std::fmt::Debug for ShortWake {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ShortWake")
+    }
+}
+
+/// An item whose buffers go back to the kernel while its pool holds it away, and come back on the job's thread. Pooled items
+/// are scratch each use writes before it reads, so only what an item keeps between uses has to be forgotten
+pub trait IdleItem {
+    /// Forget what the item keeps between uses and give its buffers' pages back, and return the bytes given
+    fn give_back_pages(&mut self) -> usize;
+    /// Bring the pages back into memory on this thread, before a take hands the item out, and return the bytes brought. A
+    /// populate the kernel refuses leaves the pages to fault in at their first use
+    fn take_back_pages(&mut self) -> usize;
+}
+
+/// What a pool's idle step moved: bytes given back and bytes brought back
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IdleMoves {
+    pub given: u64,
+    pub brought: u64,
 }
 
 /// One item's place, on cache lines of its own
@@ -125,12 +170,21 @@ impl<Item> Pool<Item> {
             passes: AtomicU64::new(0),
             wakes: AtomicU64::new(0),
             waits: AtomicU64::new(0),
+            away: Mutex::new(touched_room(count)),
+            away_count: AtomicUsize::new(0),
+            asking: AtomicUsize::new(0),
+            low_free: AtomicUsize::new(count),
+            on_short: OnceLock::new(),
+            take_back: OnceLock::new(),
+            self_brought: AtomicU64::new(0),
+            self_brought_bytes: AtomicU64::new(0),
         };
         // some platforms set a lock up at its first use, and that's a job for open
         for slot in &pool.slots {
             drop(hold(&slot.item));
         }
         drop(hold(&pool.line));
+        drop(hold(&pool.away));
         for line in &pool.freed {
             line.notify_all();
         }
@@ -224,11 +278,64 @@ impl<Item> Pool<Item> {
             if let Ok(mut held) = slot.item.try_lock()
                 && let Some(item) = held.take()
             {
-                self.free.fetch_sub(1, Ordering::AcqRel);
+                let left = self.free.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                // a plain read keeps the shared line clean while the count stays over the low mark
+                if left < self.low_free.load(Ordering::Relaxed) {
+                    self.low_free.fetch_min(left, Ordering::Relaxed);
+                }
                 return Some(item);
             }
         }
         None
+    }
+
+    /// Set what a take calls when too few items are ready and some are away
+    pub fn set_on_short(&self, wake: crate::pool_room::GrowWake) {
+        let _set = self.on_short.set(ShortWake(wake));
+    }
+
+    /// Wait for the job to bring items back while fewer than a take needs are free and some are away. The wait is bounded, and a
+    /// take past it waits in line as it would for items out
+    fn ask_back(&self, count: usize) {
+        let Some(wake) = self.on_short.get() else {
+            return;
+        };
+        if self.away_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.asking.fetch_add(count, Ordering::AcqRel);
+        for _ask in 0..MOST_ASKS {
+            if self.away_count.load(Ordering::Acquire) == 0 || self.free_count() >= count {
+                break;
+            }
+            (wake.0)();
+        }
+        self.asking.fetch_sub(count, Ordering::AcqRel);
+        // a job that can't run, a stopping store's or a simulation's that runs no job inside a wait, never answers, and the take
+        // brings what it lacks back itself so it never waits in line for items no one returns
+        let Some(take_back) = self.take_back.get() else {
+            return;
+        };
+        let mut away = hold(&self.away);
+        while self.free_count() < count
+            && let Some(mut item) = away.pop()
+        {
+            let brought = take_back(&mut item);
+            self.self_brought.fetch_add(1, Ordering::Relaxed);
+            self.self_brought_bytes.fetch_add(brought as u64, Ordering::AcqRel);
+            self.put(item);
+        }
+        self.away_count.store(away.len(), Ordering::Release);
+    }
+
+    /// Count the items takes brought back themselves since open
+    pub fn self_brought(&self) -> u64 {
+        self.self_brought.load(Ordering::Relaxed)
+    }
+
+    /// Count the items away for a quiet spell
+    pub fn away_count(&self) -> usize {
+        self.away_count.load(Ordering::Acquire)
     }
 
     /// Put an item in the first empty slot, which exists since every item has one
@@ -267,6 +374,7 @@ impl<Item> Pool<Item> {
         {
             return item;
         }
+        self.ask_back(1);
         let mut was_passed = false;
         let mut line = self.wait_for(1, &mut was_passed);
         let ticket = line.serving;
@@ -289,6 +397,7 @@ impl<Item> Pool<Item> {
             return;
         }
         self.many_waiting.fetch_add(1, Ordering::AcqRel);
+        self.ask_back(count);
         let mut was_passed = false;
         let mut line = self.wait_for(count, &mut was_passed);
         let ticket = line.serving;
@@ -370,6 +479,99 @@ impl<Item> Pool<Item> {
         if self.queued.load(Ordering::Acquire) > 0 {
             self.wake();
         }
+    }
+}
+
+impl IdleItem for crate::record::record_reader::RecordReader {
+    fn give_back_pages(&mut self) -> usize {
+        Self::give_back_pages(self)
+    }
+
+    fn take_back_pages(&mut self) -> usize {
+        Self::take_back_pages(self)
+    }
+}
+
+impl IdleItem for crate::segment::footer_reader::FooterReader {
+    fn give_back_pages(&mut self) -> usize {
+        Self::give_back_pages(self)
+    }
+
+    fn take_back_pages(&mut self) -> usize {
+        Self::take_back_pages(self)
+    }
+}
+
+impl IdleItem for crate::rows::row_group::RowGroupBuffer {
+    fn give_back_pages(&mut self) -> usize {
+        Self::give_back_pages(self)
+    }
+
+    fn take_back_pages(&mut self) -> usize {
+        Self::take_back_pages(self)
+    }
+}
+
+impl<Plain: Copy> IdleItem for Vec<Plain> {
+    fn give_back_pages(&mut self) -> usize {
+        crate::pool_room::give_back_list(self.as_mut_ptr(), 0, self.capacity())
+    }
+
+    fn take_back_pages(&mut self) -> usize {
+        crate::pool_room::take_back_whole(self.as_mut_ptr(), self.capacity())
+    }
+}
+
+impl<Item: IdleItem> Pool<Item> {
+    /// Bring items back for callers in line and keep one free while any are away, each one's pages written in on this thread. At a
+    /// window's end, send the free items past the most the window had in use and one spare away with their pages given back, and
+    /// start the next window
+    pub fn step_idle(&self, is_window_end: bool) -> IdleMoves {
+        let _set = self.take_back.set(<Item as IdleItem>::take_back_pages);
+        let mut moves = IdleMoves { brought: self.self_brought_bytes.swap(0, Ordering::AcqRel), ..IdleMoves::default() };
+        let mut away = hold(&self.away);
+        let asked = self.queued.load(Ordering::Acquire) as usize + self.asking.load(Ordering::Acquire);
+        let wanted = asked.saturating_sub(self.free_count()) + usize::from(self.free_count() == 0);
+        let mut brought = 0;
+        while brought < wanted
+            && let Some(mut item) = away.pop()
+        {
+            moves.brought += item.take_back_pages() as u64;
+            self.put(item);
+            brought += 1;
+        }
+        if brought > 0 {
+            self.away_count.store(away.len(), Ordering::Release);
+            self.wake_if_waited_for();
+        }
+        if is_window_end {
+            let ready = self.slots.len() - away.len();
+            let peak = ready.saturating_sub(self.low_free.load(Ordering::Acquire));
+            let keep = (peak + 1).min(ready);
+            for _item in keep..ready {
+                let Some(mut item) = self.grab_spare() else {
+                    break;
+                };
+                moves.given += item.give_back_pages() as u64;
+                away.push(item);
+            }
+            self.away_count.store(away.len(), Ordering::Release);
+            self.low_free.store(self.free_count(), Ordering::Release);
+        }
+        moves
+    }
+
+    /// Take a free item for the job, leaving the low mark as it is
+    fn grab_spare(&self) -> Option<Item> {
+        for slot in &self.slots {
+            if let Ok(mut held) = slot.item.try_lock()
+                && let Some(item) = held.take()
+            {
+                self.free.fetch_sub(1, Ordering::AcqRel);
+                return Some(item);
+            }
+        }
+        None
     }
 }
 

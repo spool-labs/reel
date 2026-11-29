@@ -242,6 +242,16 @@ impl ScanBatch {
         }
     }
 
+    /// Give back the room past the batch's lists, or bring it back into memory on this thread, and return the bytes
+    pub fn move_spare(&mut self, is_give: bool) -> usize {
+        crate::pool_room::move_spare(&mut self.entries, is_give)
+            + crate::pool_room::move_spare(&mut self.keys, is_give)
+            + crate::pool_room::move_spare(&mut self.records, is_give)
+            + crate::pool_room::move_spare(&mut self.rows, is_give)
+            + crate::pool_room::move_spare(&mut self.spans, is_give)
+            + crate::pool_room::move_spare(&mut self.trusted, is_give)
+    }
+
     /// Drop every key the batch holds
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -767,6 +777,18 @@ impl ScanState {
         self.generation = NO_GENERATION;
     }
 
+    /// Give back the scan's buffers while the pool holds it away, after the clears a start makes, or bring them back into memory
+    /// on this thread, and return the bytes. Each list gives only its room past what it holds
+    pub fn move_pages(&mut self, is_give: bool) -> usize {
+        if is_give {
+            self.forget_held();
+            self.batch.clear();
+            self.forget_sorted();
+        }
+        let sources: usize = self.sources.iter_mut().map(|source| crate::pool_room::move_spare(&mut source.key, is_give) + crate::pool_room::move_spare(&mut source.held, is_give)).sum();
+        sources + self.window.move_bytes(is_give) + self.batch.move_spare(is_give) + self.sorted.move_spare(is_give) + self.sorted_spare.move_spare(is_give)
+    }
+
     /// Start a count over from its first key, stepping every row from here on
     pub fn restart_count(&mut self) {
         self.position.clear();
@@ -1288,6 +1310,16 @@ impl ScanWindows {
         for window in &mut self.windows {
             window.clear();
         }
+    }
+
+    /// Give back the windows' bytes, which hold no record once cleared, or bring them back into memory on this thread, and return
+    /// the bytes
+    pub fn move_bytes(&mut self, is_give: bool) -> usize {
+        self.clear();
+        self.windows.iter_mut().map(|window| {
+            let (start, capacity) = (window.bytes.as_mut_ptr(), window.bytes.capacity());
+            if is_give { crate::pool_room::give_back_list(start, 0, capacity) } else { crate::pool_room::take_back_whole(start, capacity) }
+        }).sum()
     }
 
     /// Find a record's bytes in the window that holds its segment

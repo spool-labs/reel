@@ -313,6 +313,8 @@ pub struct WalkJob<Backend: Io> {
     pub target: Option<WalkTarget>,
     pub retry_at: Option<Nanoseconds>,
     counter: BlockCounter<Backend>,
+    /// The bytes of the counter's buffers a quiet spell gave back, until the walk's next inline block takes them back
+    counter_given: Option<u64>,
     counts: BlockCounts,
     waiting_frees: FixedList<FreeRecord>,
     next_handed_out: u32,
@@ -337,9 +339,26 @@ pub struct WalkWorker<Backend: Io> {
     pub seat: (usize, usize),
     /// The I/O class the worker's thread holds now: idle while reclaim can wait, the default once a volume runs short of room
     pub is_io_idle: bool,
+    /// When the worker last found nothing to do, and whether its counter's buffers went back for the quiet spell since
+    pub idle_since: Option<Nanoseconds>,
+    pub given: u64,
+    pub is_given: bool,
 }
 
 impl<Backend: Io> BlockCounter<Backend> {
+    /// Give the block buffer, the cursor's room and the lookups back while the worker is idle, and return the bytes given. Every
+    /// block a worker counts reads its block in and clears the lookups first
+    pub fn give_back_idle(&mut self) -> usize {
+        self.block.give_back_scratch() + self.cursor.give_back_idle() + self.lookups.give_back_idle()
+    }
+
+    /// Bring what the idle worker gave back into memory again on its own thread, before it counts a block
+    pub fn take_back_idle(&mut self) -> Result<()> {
+        self.block.take_back_scratch()?;
+        self.cursor.take_back_idle()?;
+        self.lookups.take_back_idle()
+    }
+
     /// Allocate the fixed buffers
     pub fn new(state: Arc<EngineState<Backend>>) -> Self {
         Self {
@@ -578,6 +597,7 @@ impl<Backend: Io> WalkJob<Backend> {
         Self {
             apply: CoverApply::new(Arc::clone(&state), volume),
             counter: BlockCounter::new(Arc::clone(&state)),
+            counter_given: None,
             state,
             volume,
             target: None,
@@ -716,9 +736,25 @@ impl<Backend: Io> WalkJob<Backend> {
         }
     }
 
+    /// Give the counter's buffers back for a quiet spell while the walk has no target
+    pub fn give_back_counter(&mut self) {
+        if self.target.is_some() || self.counter_given.is_some() {
+            return;
+        }
+        let given = self.counter.give_back_idle() as u64;
+        self.state.job_buffers_given.fetch_add(given, Ordering::AcqRel);
+        self.counter_given = Some(given);
+    }
+
     /// Count one row block, and land its counts and the new position under one hold
     pub fn count_and_land(&mut self, target: WalkTarget) -> Result<()> {
         let state = Arc::clone(&self.state);
+        // the buffers a quiet spell gave back come in on this thread, before the block reads into them
+        if let Some(given) = self.counter_given.take() {
+            let _taken = self.counter.take_back_idle();
+            state.job_buffers_given.fetch_sub(given, Ordering::AcqRel);
+            state.job_buffer_takes.fetch_add(1, Ordering::Relaxed);
+        }
         let volume = &state.volumes[self.volume];
         let mut counts = mem::take(&mut self.counts);
         let started = state.io.now();
@@ -1089,6 +1125,13 @@ impl<Backend: Io> WalkWorker<Backend> {
     fn count_slot(&mut self, state: &EngineState<Backend>, volume: &Volume<Backend>, slot: &WalkSlot) {
         let cell = &state.workers.cells[self.index];
         cell.is_active.store(true, Ordering::Release);
+        // the buffers a quiet spell gave back come in on this thread, before the block reads into them
+        if self.is_given {
+            let _taken = self.counter.take_back_idle();
+            state.job_buffers_given.fetch_sub(self.given, Ordering::AcqRel);
+            state.job_buffer_takes.fetch_add(1, Ordering::Relaxed);
+            self.is_given = false;
+        }
         let mut work = hold(&slot.work);
         let SlotWork { target, next_block, counts } = &mut *work;
         // blocks reach a worker out of order, so each one finds the key before it
@@ -1194,8 +1237,33 @@ impl<Backend: Io> Job for WalkWorker<Backend> {
         }
         let state = Arc::clone(&self.state);
         if state.workers.look_or_idle(self.index, || self.count_one() || self.take_seat()) {
+            self.idle_since = None;
             return JobStep::Worked;
         }
+        self.step_idle()
+    }
+}
+
+impl<Backend: Io> WalkWorker<Backend> {
+    /// Sleep until the decay passes with no work, then give the counter's buffers back and sleep until woken
+    fn step_idle(&mut self) -> JobStep {
+        #[cfg(feature = "test-hooks")]
+        if crate::engine::reserve_job::IDLE_GIVE_BACK_OFF.load(Ordering::Acquire) {
+            return JobStep::Idle;
+        }
+        if self.is_given {
+            return JobStep::Idle;
+        }
+        let now = self.state.io.now();
+        let since = *self.idle_since.get_or_insert(now);
+        let deadline = Nanoseconds(since.0 + crate::pool_room::decay_nanos());
+        if now < deadline {
+            self.state.note_idle_deadline(deadline);
+            return JobStep::Idle;
+        }
+        self.given = self.counter.give_back_idle() as u64;
+        self.state.job_buffers_given.fetch_add(self.given, Ordering::AcqRel);
+        self.is_given = true;
         JobStep::Idle
     }
 }

@@ -193,6 +193,17 @@ impl<Item: Copy> FixedList<Item> {
         self
     }
 
+    /// Give back the whole pages of the list's room, items and all, for a list whose items are scratch while its owner is idle, and
+    /// return the bytes given
+    pub fn give_back_scratch(&mut self) -> usize {
+        crate::pool_room::give_back_list(self.start.as_ptr(), 0, self.capacity)
+    }
+
+    /// Bring a list's room given back into memory again on this thread
+    pub fn take_back_scratch(&mut self) -> std::io::Result<()> {
+        crate::pool_room::take_back_list(self.start.as_ptr(), 0, self.capacity)
+    }
+
     /// Count the items in use
     pub fn len(&self) -> usize {
         self.length

@@ -147,6 +147,18 @@ list_bytes::<u8>(ROW_BLOCK_BYTES) + list_bytes::<u16>(MAX_RESTARTS) + list_bytes
     }
 
     /// Read the heap these buffers hold
+    /// Give the builder's buffers back while its owner is idle, and return the bytes given. Every block starts with a clear
+    pub fn give_back_idle(&mut self) -> usize {
+        self.bytes.give_back_scratch() + self.restarts.give_back_scratch() + self.last_key.give_back_scratch()
+    }
+
+    /// Bring the buffers given back into memory again on this thread
+    pub fn take_back_idle(&mut self) -> std::io::Result<()> {
+        self.bytes.take_back_scratch()?;
+        self.restarts.take_back_scratch()?;
+        self.last_key.take_back_scratch()
+    }
+
     pub fn heap_bytes(&self) -> ByteCount {
         let restarts = self.restarts.capacity() * size_of::<u16>();
         ByteCount((self.bytes.capacity() + restarts + self.last_key.capacity()) as u64)

@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+#[cfg(feature = "test-hooks")]
+use std::sync::atomic::AtomicBool;
 
 use reel_core::units::{ByteCount, FileOffset, Nanoseconds, RowCount};
 use crate::index::sorted_keys::planned_index_bytes;
@@ -74,6 +76,10 @@ pub struct RoomAhead<File> {
     pub from: u64,
     pub end: u64,
 }
+
+/// Keeps every idle give-back off, so a first burst row can run the same build both ways
+#[cfg(feature = "test-hooks")]
+pub static IDLE_GIVE_BACK_OFF: AtomicBool = AtomicBool::new(false);
 
 /// The job that saves the next reservation, so no writer waits on a root's sync
 pub struct ReserveJob<Backend: Io> {
@@ -183,6 +189,9 @@ impl<Backend: Io> ReserveJob<Backend> {
             let _given = room.release_idle(now);
         }
         let target = self.hold_to_target(now);
+        self.step_idle_shares(now, target);
+        self.wake_idle_jobs(now);
+        self.step_idle_pools(now);
         self.grow_pool_steps(target);
         // a segment the filter arena had no room for gets it after the pools, which writers wait on, on this thread, and the planner
         // loads it on its next step
@@ -195,6 +204,101 @@ impl<Backend: Io> ReserveJob<Backend> {
             {
                 task.wake();
             }
+        }
+    }
+
+    /// Bring pooled buffers back for callers that found every ready one out, and at each decay send the free ones past what the
+    /// last decay had in use and one spare away with their pages given back
+    fn step_idle_pools(&self, now: u64) {
+        let state = &self.state;
+        let since = state.pool_window_since.load(Ordering::Acquire);
+        let mut is_window_end = since > 0 && now.saturating_sub(since) >= decay_nanos();
+        if since == 0 || is_window_end {
+            state.pool_window_since.store(now.max(1), Ordering::Release);
+        }
+        #[cfg(feature = "test-hooks")]
+        if IDLE_GIVE_BACK_OFF.load(Ordering::Acquire) {
+            is_window_end = false;
+        }
+        let moves = [
+            state.record_readers.step_idle(is_window_end),
+            state.footer_readers.step_idle(is_window_end),
+            state.job_footer_readers.step_idle(is_window_end),
+            state.ring_record_readers.step_idle(is_window_end),
+            state.ring_footer_readers.step_idle(is_window_end),
+            state.batch_rows.step_idle(is_window_end),
+            state.batch_records.step_idle(is_window_end),
+            state.batch_lengths.step_idle(is_window_end),
+            state.read_pool.scans.step_idle(is_window_end),
+        ];
+        if moves.iter().any(|moved| moved.brought > 0) {
+            state.buffers_line.wake();
+        }
+        for moved in moves {
+            if moved.given > 0 {
+                state.job_buffers_given.fetch_add(moved.given, Ordering::AcqRel);
+            }
+            if moved.brought > 0 {
+                let _left = state.job_buffers_given.fetch_update(Ordering::AcqRel, Ordering::Acquire, |given| Some(given.saturating_sub(moved.brought)));
+            }
+        }
+    }
+
+    /// Wake the seal jobs, the planner and the workers once an idle one's quiet spell has reached the decay, so each gives its
+    /// buffers back on its own thread
+    fn wake_idle_jobs(&self, now: u64) {
+        let state = &self.state;
+        if state.idle_deadline.load(Ordering::Acquire) > now {
+            return;
+        }
+        state.idle_deadline.store(u64::MAX, Ordering::Release);
+        let tasks = state.seal_tasks.iter().chain([&state.planner_task]).chain(state.workers.cells.iter().map(|cell| &cell.task));
+        for task in tasks.filter_map(|task| task.get()) {
+            task.wake();
+        }
+    }
+
+    /// Give the compress shares back once the decay passes with no large value compressed, and bring them back on this thread when
+    /// a large put waits for them, while the host has room. Shares pressure gave back stay with the ladder
+    fn step_idle_shares(&self, now: u64, target: u64) {
+        #[cfg(feature = "test-hooks")]
+        if IDLE_GIVE_BACK_OFF.load(Ordering::Acquire) {
+            return;
+        }
+        let state = &self.state;
+        let idle = &state.idle_shares;
+        if state.are_shares_given.load(Ordering::Acquire) {
+            if idle.is_idle.load(Ordering::Acquire) && idle.is_wanted.swap(false, Ordering::AcqRel) {
+                // with no room for them under the host's margin or the target the shares stay away as they do under pressure: a
+                // large put stores its value as written with no wait, and the ladder brings them back once room returns
+                let room = host_left(&state.io.host_memory()).min(target.saturating_sub(self.held_bytes()));
+                if state.shares_given_bytes.load(Ordering::Acquire) > room {
+                    idle.end_idle();
+                    return;
+                }
+                let _brought = bring_back_shares(state, room);
+                // a share a put held through the bring-back stays away, and the put asks again
+                if !state.are_shares_given.load(Ordering::Acquire) {
+                    idle.seen.store(idle.compressed.load(Ordering::Acquire), Ordering::Release);
+                    idle.quiet_since.store(now, Ordering::Release);
+                    idle.end_idle();
+                } else {
+                    idle.line.wake();
+                }
+            }
+            return;
+        }
+        let compressed = idle.compressed.load(Ordering::Acquire);
+        let since = idle.quiet_since.load(Ordering::Acquire);
+        if since == 0 || compressed != idle.seen.load(Ordering::Acquire) {
+            idle.seen.store(compressed, Ordering::Release);
+            idle.quiet_since.store(now.max(1), Ordering::Release);
+            return;
+        }
+        if now.saturating_sub(since) >= decay_nanos() {
+            // the flag a put waits on goes up before the one that sends it to wait
+            idle.is_idle.store(true, Ordering::Release);
+            let _given = give_back_shares(state);
         }
     }
 
@@ -216,13 +320,9 @@ impl<Backend: Io> ReserveJob<Backend> {
         PoolRoom::grow_rooms(&self.state.pool_rooms, &mut room_left);
     }
 
-    /// Read the memory the store holds now: what lies outside its rooms, measured at open, and every room's bytes in memory
+    /// Read the memory the store holds now, as the report gives it
     pub fn held_bytes(&self) -> u64 {
-        let rooms: u64 = self.state.pool_rooms.iter().map(|room| room.committed() as u64).sum();
-        // the heap measured at open counts the whole caches, whose shards given back hold no memory
-        // the growing lists count by what they hold now, so lists that grow with the segments press on the target as pools do
-        let given = caches_given_back(&self.state) + self.state.shares_given_bytes.load(Ordering::Acquire);
-        (self.state.fixed_heap.load(Ordering::Acquire) + rooms + self.state.lists_in_memory()).saturating_sub(given)
+        self.state.held_bytes()
     }
 
     /// Walk the ladder down to the store's memory target when it holds more, lift the caps once it has held well under the target
@@ -283,11 +383,14 @@ impl<Backend: Io> ReserveJob<Backend> {
                 // row it holds and missed, the quarter its refill may grow past that and the extent the last growth may end in,
                 // and the compact job refills it. An index its ceiling can't hold stays marked until a rebalance raises it
                 let room = (target - held).min(host_left(&memory));
-                // the whole caches come back first, empty, and fill from reads, and the compress shares after them
+                // the whole caches come back first, empty, and fill from reads, and the compress shares after them. Shares a quiet
+                // spell gave back stay away until a large put asks
                 let room = room.saturating_sub(bring_back_caches(state, room));
-                let room = room.saturating_sub(bring_back_shares(state, room));
-                // a cache or a share still away brings the next step on soon
-                let is_away = whole_caches(state).any(|cache| cache.absent_shards() > 0) || state.are_shares_given.load(Ordering::Acquire);
+                let is_idle = state.idle_shares.is_idle.load(Ordering::Acquire);
+                let room = if is_idle { room } else { room.saturating_sub(bring_back_shares(state, room)) };
+                // a cache or a share pressure took still away brings the next step on soon
+                let are_pressed_away = state.are_shares_given.load(Ordering::Acquire) && !is_idle;
+                let is_away = whole_caches(state).any(|cache| cache.absent_shards() > 0) || are_pressed_away;
                 state.is_bringing_back.store(is_away, Ordering::Release);
                 for index in state.sorted.iter().flatten().filter(|index| index.mark().is_some()) {
                     let rows = RowCount(index.past_capacity().0 + index.entry_count().0);
@@ -341,8 +444,10 @@ impl<Backend: Io> ReserveJob<Backend> {
         if over > 0 {
             over = over.saturating_sub(give_back_caches(state, over));
         }
-        // the compress shares go after the caches: a large lz4 value is stored as written until they come back
+        // the compress shares go after the caches: a large lz4 value is stored as written until they come back, and a put waiting
+        // for shares a quiet spell gave back stops waiting
         if over > 0 {
+            state.idle_shares.end_idle();
             over = over.saturating_sub(give_back_shares(state));
         }
         if over > 0 {

@@ -992,6 +992,41 @@ pub fn take_back_buffer(start: *mut u8, bytes: usize) {
     }
 }
 
+/// Give back the whole pages of a list's room past the items it holds, and return the bytes given. The owner holds off every use of
+/// that room until it takes it back with take_back_list
+pub fn give_back_list<Item>(start: *mut Item, length: usize, capacity: usize) -> usize {
+    let size = size_of::<Item>();
+    give_back_buffer(start.cast::<u8>().wrapping_add(length * size), (capacity - length.min(capacity)) * size)
+}
+
+/// Bring a list's room past its items back into memory on this thread, writing its pages in before its owner uses them
+pub fn take_back_list<Item>(start: *mut Item, length: usize, capacity: usize) -> Result<()> {
+    let size = size_of::<Item>();
+    let Some((first, bytes)) = whole_pages(start.cast::<u8>().wrapping_add(length * size), (capacity - length.min(capacity)) * size) else {
+        return Ok(());
+    };
+    take_pages_back(first, bytes);
+    populate(first, bytes, crate::region::page_bytes())
+}
+
+/// Give back a list's room past its items, or bring it back into memory on this thread, and return the bytes of the whole pages
+pub fn move_spare<Item>(list: &mut Vec<Item>, is_give: bool) -> usize {
+    let (start, length, capacity) = (list.as_mut_ptr(), list.len(), list.capacity());
+    if is_give {
+        return give_back_list(start, length, capacity);
+    }
+    let _populated = take_back_list(start, length, capacity);
+    let size = size_of::<Item>();
+    whole_pages(start.cast::<u8>().wrapping_add(length * size), (capacity - length) * size).map_or(0, |(_first, bytes)| bytes)
+}
+
+/// Bring a list's whole room back into memory on this thread, and return the bytes of the whole pages it covers
+pub fn take_back_whole<Item>(start: *mut Item, capacity: usize) -> usize {
+    let bytes = capacity * size_of::<Item>();
+    let _populated = take_back_list(start, 0, capacity);
+    whole_pages(start.cast(), bytes).map_or(0, |(_first, length)| length)
+}
+
 /// Find the whole pages a buffer covers, if it covers any
 pub fn whole_pages(start: *mut u8, bytes: usize) -> Option<(*mut u8, usize)> {
     let page = crate::region::page_bytes();

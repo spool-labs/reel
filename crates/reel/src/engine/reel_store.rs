@@ -33,7 +33,7 @@ use crate::engine::engine_sizing::{
     SHARED_JOBS, StoreShape, GATHER_BYTES, assumed_segment_bytes, capped_entries, disk_entries, entry_cost, entry_cover, floor_entries,
     ARENA_GROWTH, dead_bits_bytes, segment_bytes_for, target_rows, IndexAsk, index_ask, index_cap, is_index_exact, share_indexes,
 };
-use crate::engine::engine_state::{EngineState, PLACE_RUN, SEGMENT_NUMBER_BATCH, SlotFile};
+use crate::engine::engine_state::{EngineState, IdleShares, PLACE_RUN, SEGMENT_NUMBER_BATCH, SlotFile};
 use crate::engine::open_segment::{RecordWindow, RowQueue, SegmentPhase, fits_a_segment_path, reserve_step, set_reserve_step, window_bytes_for};
 use crate::engine::ration::Ration;
 use crate::engine::ring_job::RingReaper;
@@ -998,6 +998,9 @@ pub fn start_jobs<Backend: Io>(state: &Arc<EngineState<Backend>>) -> Result<(), 
             rewrite: None,
             seat: (0, 0),
             is_io_idle: true,
+            idle_since: None,
+            given: 0,
+            is_given: false,
         };
         state.walk_heap.fetch_add(worker.counter.heap_bytes().0, Ordering::AcqRel);
         let (task, priority) = state.io.spawn_worker("reel-walk", worker).map_err(open_error("starting a job"))?;
@@ -1011,6 +1014,7 @@ pub fn start_jobs<Backend: Io>(state: &Arc<EngineState<Backend>>) -> Result<(), 
         compactions,
         filters: (0..state.volumes.len()).map(|volume| FilterLoader::new(Arc::clone(state), volume)).collect(),
         last: 0,
+        idle_since: None,
     };
     let task = state.io.spawn_job("reel-planner", planner).map_err(open_error("starting a job"))?;
     let _set = state.planner_task.set(task);
@@ -1023,6 +1027,26 @@ pub fn start_jobs<Backend: Io>(state: &Arc<EngineState<Backend>>) -> Result<(), 
     let reserve_job = ReserveJob::new(Arc::clone(state));
     let task = state.io.spawn_job("reel-reserve", reserve_job).map_err(open_error("starting a job"))?;
     let _set = state.reserve_task.set(task);
+    // a take that finds every ready buffer out while some are away wakes the reserve job, which brings them back
+    let weak = Arc::downgrade(state);
+    let wake: crate::pool_room::GrowWake = Arc::new(move || {
+        if let Some(state) = weak.upgrade() {
+            let seen = state.buffers_line.seen();
+            if let Some(task) = state.reserve_task.get() {
+                task.wake();
+            }
+            state.io.wait_on(&state.buffers_line, seen, crate::engine::reports::SLOT_WAIT);
+        }
+    });
+    state.record_readers.set_on_short(Arc::clone(&wake));
+    state.footer_readers.set_on_short(Arc::clone(&wake));
+    state.job_footer_readers.set_on_short(Arc::clone(&wake));
+    state.ring_record_readers.set_on_short(Arc::clone(&wake));
+    state.ring_footer_readers.set_on_short(Arc::clone(&wake));
+    state.batch_rows.set_on_short(Arc::clone(&wake));
+    state.batch_records.set_on_short(Arc::clone(&wake));
+    state.batch_lengths.set_on_short(Arc::clone(&wake));
+    state.read_pool.scans.set_on_short(wake);
     // a pool with less than one extent free wakes the job, which grows it on its own thread
     let engine = Arc::downgrade(state);
     let wake: GrowWake = Arc::new(move || {
@@ -1703,6 +1727,12 @@ pub fn build_state<Backend: Io>(inputs: OpenInputs<'_, Backend>) -> Result<Engin
         stored_shares: Pool::new(shares),
         are_shares_given: AtomicBool::new(false),
         shares_given_bytes: AtomicU64::new(0),
+        idle_shares: IdleShares::new(),
+        job_buffers_given: AtomicU64::new(0),
+        job_buffer_takes: AtomicU64::new(0),
+        idle_deadline: AtomicU64::new(u64::MAX),
+        pool_window_since: AtomicU64::new(0),
+        buffers_line: WakeLine::new(),
         batch_rows: Pool::new((0..counts.write_buffers).map(|_buffer| RowGroupBuffer::new(GROUP_BYTES)).collect()),
         batch_records: Pool::new((0..counts.write_buffers).map(|_buffer| touched_zeroes(GATHER_BYTES)).collect()),
         batch_lengths: Pool::new(vec![touched_filled(if sizing.is_read_only { 0 } else { sizing.segment_rows.0 as usize }, 0)]),

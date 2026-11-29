@@ -5275,6 +5275,110 @@ fn the_ladder_gives_the_compress_shares_back_and_brings_them_back() {
     store.close().expect("close");
 }
 
+// the job gives the compress shares back once the decay passes with no large value compressed, and the ladder leaves them away
+// while the store is well under its target. The next large put waits for the job to bring them back and is compressed as before
+#[test]
+fn quiet_shares_go_back_and_the_next_large_put_waits_for_them() {
+    let io = SimulatedIo::new(Seed(76));
+    SIM_CODEC.with(|codec| codec.set(Codec::Lz4));
+    let config = config(CAPACITY);
+    SIM_CODEC.with(|codec| codec.set(Codec::None));
+    let store = ReelStore::open(io.clone(), &config).expect("open");
+    let large = |number: u64| {
+        let mut value = format!("quiet-{number:06}-").into_bytes();
+        value.resize(3 * reel::record::codec::CHUNK_BYTES + 100, b'q');
+        value
+    };
+    store.put(COLUMN, &key(0), &large(0)).expect("put");
+    let idle = &store.state.idle_shares;
+    assert_eq!(idle.compressed.load(Ordering::Acquire), 1, "the first large value wasn't compressed");
+    // two decays of quiet, a second at a time
+    let quiet = |io: &SimulatedIo| {
+        for _second in 0..2 * reel::pool_room::DECAY_NANOS / 1_000_000_000 {
+            io.advance_clock(Nanoseconds(1_000_000_000));
+            for _step in 0..64 {
+                if io.step_any().is_none() {
+                    break;
+                }
+            }
+        }
+    };
+    quiet(&io);
+    let report = store.memory_report();
+    assert!(report.compress_given_back.0 > 0 && idle.is_idle.load(Ordering::Acquire), "the quiet store kept its shares: {report:?}");
+    quiet(&io);
+    assert!(store.memory_report().compress_given_back.0 > 0, "the ladder brought back shares a quiet spell gave back");
+    store.put(COLUMN, &key(1), &large(1)).expect("put after the quiet spell");
+    let report = store.memory_report();
+    assert!(report.compress_given_back.0 == 0 && !store.state.are_shares_given.load(Ordering::Acquire), "the shares stayed away: {report:?}");
+    assert!(idle.waits.load(Ordering::Acquire) > 0, "the put never waited for the shares");
+    assert_eq!(idle.compressed.load(Ordering::Acquire), 2, "the put after the quiet spell stored its value as written");
+    // a batch with a large value waits the same way
+    quiet(&io);
+    assert!(store.memory_report().compress_given_back.0 > 0, "the second quiet spell kept the shares");
+    let waits = idle.waits.load(Ordering::Acquire);
+    let mut batch = WriteBatch::new();
+    batch.put(COLUMN, &key(2), &large(2));
+    store.write_batch(&batch).expect("batch after the quiet spell");
+    assert!(idle.waits.load(Ordering::Acquire) > waits, "the batch never waited for the shares");
+    assert!(idle.compressed.load(Ordering::Acquire) > 2, "the batch after the quiet spell stored its value as written");
+    let mut value = Vec::new();
+    for number in 0..3 {
+        assert!(store.get(COLUMN, &key(number), &mut value).expect("get") && value == large(number), "value {number} read back wrong");
+    }
+    seal_all(&store, &io);
+    store.close().expect("close");
+}
+
+// shares a quiet spell gave back with no room left under the host's margin to come back stay away as under pressure: a large put
+// waits at most once and stores its value as written, and the held figure leaves the shares out while they're away
+#[test]
+fn quiet_shares_with_no_room_to_come_back_send_puts_as_written() {
+    let io = SimulatedIo::new(Seed(77));
+    SIM_CODEC.with(|codec| codec.set(Codec::Lz4));
+    let config = config(CAPACITY);
+    SIM_CODEC.with(|codec| codec.set(Codec::None));
+    let store = ReelStore::open(io.clone(), &config).expect("open");
+    let large = |number: u64| {
+        let mut value = format!("tight-{number:06}-").into_bytes();
+        value.resize(3 * reel::record::codec::CHUNK_BYTES + 100, b't');
+        value
+    };
+    store.put(COLUMN, &key(0), &large(0)).expect("put");
+    let idle = &store.state.idle_shares;
+    let held_before = store.memory_report().memory_held.0;
+    for _second in 0..2 * reel::pool_room::DECAY_NANOS / 1_000_000_000 {
+        io.advance_clock(Nanoseconds(1_000_000_000));
+        for _step in 0..64 {
+            if io.step_any().is_none() {
+                break;
+            }
+        }
+    }
+    let given = store.memory_report().compress_given_back.0;
+    assert!(given > 0 && idle.is_idle.load(Ordering::Acquire), "the quiet store kept its shares");
+    let held_after = store.memory_report().memory_held.0;
+    assert!(held_after + given <= held_before, "the held figure kept the shares: {held_before} B before, {held_after} B after {given} B went back");
+    // room past the margin for half the shares: under what a bring-back needs, and far over the half margin that reads as pressure
+    let total = 1_u64 << 30;
+    let margin = reel::engine::reserve_job::host_margin(total);
+    io.set_host_memory(reel::io::host_memory::HostMemory { total: ByteCount(total), available: ByteCount(margin + given / 2), group_room: None, group_limit: None, group_anon_room: None });
+    let mut most = 0;
+    for number in 1..=4 {
+        let waits = idle.waits.load(Ordering::Acquire);
+        store.put(COLUMN, &key(number), &large(number)).expect("put");
+        most = most.max(idle.waits.load(Ordering::Acquire) - waits);
+    }
+    io.set_host_memory(reel_sim::simulated_disk::SIMULATED_HOST);
+    assert!(most <= 1, "a large put waited {most} times for shares the host has no room for");
+    let mut value = Vec::new();
+    for number in 0..5 {
+        assert!(store.get(COLUMN, &key(number), &mut value).expect("get") && value == large(number), "value {number} read back wrong");
+    }
+    seal_all(&store, &io);
+    store.close().expect("close");
+}
+
 // a put that read the shares' flag as down just before the job raised it takes shares the job already handed back: it finds them
 // empty, never writes into them, and stores its value as written, which reads back right
 #[test]

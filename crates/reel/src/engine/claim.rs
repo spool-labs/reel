@@ -66,6 +66,10 @@ impl<Backend: Io> Claim<'_, Backend> {
             if segment.slot == self.slot {
                 segment.in_flight -= 1;
                 if !self.is_landed {
+                    // a claim of no bytes, as a window's, can leave no gap
+                    if self.bytes.0 > 0 {
+                        self.volume.claims_unlanded.fetch_add(1, Ordering::Relaxed);
+                    }
                     segment.row_count = RowCount(segment.row_count.0 - self.rows.0);
                     segment.cover_rows -= self.covers;
                     let _counted = self.volume.rows_in_index.fetch_sub(self.rows.0, Ordering::Relaxed);

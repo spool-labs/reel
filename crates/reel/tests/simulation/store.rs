@@ -2126,6 +2126,46 @@ fn a_full_rows_group_leaves_no_gap() {
     store.close().expect("close");
 }
 
+// a batch its rows group can't hold takes the group's room before it claims, so it sends the group and claims once, with no claim
+// given up: with writers beside it, a claim given up behind another's is a gap the segment keeps
+#[test]
+fn a_batch_that_finds_its_group_full_gives_up_no_claim() {
+    let io = SimulatedIo::new(Seed(4_105));
+    let store = open(&io);
+    store.put(COLUMN, b"first", b"value").expect("put");
+    let volume = &store.state.volumes[0];
+    let slot = hold(&volume.claims).open[0].slot;
+    let mut batch = reel_core::write_batch::WriteBatch::new();
+    let mut need = 0;
+    for number in 0..FULL_BATCH_ROWS {
+        let key = format!("batch-{number:04}");
+        need += reel::rows::row_group::row_size(key.len());
+        batch.put(COLUMN, key.as_bytes(), &[7; FULL_BATCH_VALUE]);
+    }
+    let has_room = |bytes: usize| {
+        let queue = hold(&store.state.queues[slot.0 as usize]);
+        queue.filling.has_room(queue.reserved + bytes)
+    };
+    // single rows fill the group until the batch no longer fits it
+    let mut number = 0;
+    while has_room(need) {
+        store.put(COLUMN, format!("fill-{number:06}").as_bytes(), b"value").expect("put");
+        number += 1;
+    }
+    let before = volume.claims_unlanded.load(Ordering::Acquire);
+    store.write_batch(&batch).expect("batch");
+    let given_up = volume.claims_unlanded.load(Ordering::Acquire) - before;
+    assert_eq!(given_up, 0, "the batch claimed and gave up {given_up} claims for a full group");
+    for number in (0..FULL_BATCH_ROWS).step_by(13) {
+        assert_eq!(read(&store, format!("batch-{number:04}").as_bytes()), Some(vec![7; FULL_BATCH_VALUE]), "row {number}");
+    }
+    store.close().expect("close");
+}
+
+// rows in the batch that finds its group full, and their values, whose records together pass a window so the batch claims its bytes
+const FULL_BATCH_ROWS: u64 = 200;
+const FULL_BATCH_VALUE: usize = 4_096;
+
 // read the open segment's write end
 fn write_end(store: &Store) -> u64 {
     hold(&store.state.volumes[0].claims).open[0].write_end.0

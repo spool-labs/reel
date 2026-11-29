@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::engine::caller_activity::thread_slot;
 use crate::engine::scan_state::ScanState;
 use crate::guard::hold;
-use crate::pool::{IdleMoves, MOST_ASKS, ShortWake, touched_room};
+use crate::pool::{IdleMoves, MOST_ASKS, ShortWait, ShortWake, touched_room};
 
 /// One scan's buffers, or none while a caller holds them
 #[repr(align(128))]
@@ -29,6 +29,8 @@ pub struct ScanPool {
     /// Scans takes waiting on the job ask for
     asking: AtomicUsize,
     on_short: OnceLock<ShortWake>,
+    /// What a scan given back calls while a take waits on the job, so it ends that wait
+    on_put: OnceLock<ShortWake>,
     /// Scans takes brought back themselves after the job left their asks unanswered
     self_brought: std::sync::atomic::AtomicU64,
     self_brought_bytes: std::sync::atomic::AtomicU64,
@@ -47,6 +49,7 @@ impl ScanPool {
             last_peak: AtomicUsize::new(0),
             asking: AtomicUsize::new(0),
             on_short: OnceLock::new(),
+            on_put: OnceLock::new(),
             self_brought: std::sync::atomic::AtomicU64::new(0),
             self_brought_bytes: std::sync::atomic::AtomicU64::new(0),
         };
@@ -55,8 +58,9 @@ impl ScanPool {
     }
 
     /// Set what a take calls when every ready scan is out and some are away
-    pub fn set_on_short(&self, wake: crate::pool_room::GrowWake) {
+    pub fn set_on_short(&self, wake: ShortWait, on_put: ShortWait) {
         let _set = self.on_short.set(ShortWake(wake));
+        let _set = self.on_put.set(ShortWake(on_put));
     }
 
     /// Count the scans away for a quiet spell
@@ -86,12 +90,16 @@ impl ScanPool {
         }
         self.asking.fetch_add(1, Ordering::AcqRel);
         let mut taken = None;
+        let is_served = || {
+            let away = self.away_count.load(Ordering::Acquire);
+            away == 0 || self.slots.len() > away + self.in_use.load(Ordering::Acquire)
+        };
         for _ask in 0..MOST_ASKS {
-            (wake.0)();
             taken = self.take_ready();
             if taken.is_some() || self.away_count.load(Ordering::Acquire) == 0 {
                 break;
             }
+            (wake.0)(&is_served);
         }
         self.asking.fetch_sub(1, Ordering::AcqRel);
         if taken.is_some() {
@@ -139,8 +147,15 @@ impl ScanPool {
 
     /// Give a scan back to the slot it came from, or to the first empty one
     pub fn give_back(&self, scan: ScanState) {
-        let _was = self.in_use.fetch_sub(1, Ordering::AcqRel);
+        // the scan is in its slot before it stops counting in use, so a waiting take that sees it ready finds it
         self.put(scan);
+        let _was = self.in_use.fetch_sub(1, Ordering::AcqRel);
+        // a take waiting on the job for a scan ends its wait on this one
+        if self.asking.load(Ordering::Acquire) > 0
+            && let Some(wake) = self.on_put.get()
+        {
+            (wake.0)(&|| true);
+        }
     }
 
     /// Bring scans back for takes that wait, and keep one ready while any are away, each one's pages written in on this thread. At

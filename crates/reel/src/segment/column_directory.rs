@@ -95,6 +95,8 @@ pub struct ColumnDirectory {
     list: RwLock<DirectoryList>,
     spare: Arc<Mutex<DirectoryList>>,
     generation: AtomicU64,
+    /// Scan steps that lost many tries hold a publish off for one try, so their two looks see one list
+    pub holds: crate::segment::step_holds::StepHolds,
 }
 
 impl Listing {
@@ -149,6 +151,7 @@ impl ColumnDirectory {
             list: RwLock::new(empty_list(capacity)?),
             spare,
             generation: AtomicU64::new(0),
+            holds: crate::segment::step_holds::StepHolds::default(),
         })
     }
 
@@ -232,6 +235,8 @@ impl ColumnDirectory {
     /// whole list for each one, and one sort fills a directory of any size
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn publish_all(&self, listings: &[Listing]) -> std::io::Result<bool> {
+        // a step holding for one try finishes it on the list it looked at, and no new hold starts until this publish is done
+        let (_turn, _waited) = self.holds.wait_to_publish();
         let mut target = hold(&self.spare);
         if listings.len() > target.entries.capacity() {
             return Ok(false);
@@ -285,6 +290,8 @@ impl ColumnDirectory {
 
     /// Publish a list with a segment added and some gone, or return false when it doesn't fit
     pub fn replace(&self, added: Option<&Listing>, removed: &[SegmentNumber]) -> std::io::Result<bool> {
+        // as in publish_all, the wait comes before the spare, so the volume's other columns don't queue behind it
+        let (_turn, _waited) = self.holds.wait_to_publish();
         let mut target = hold(&self.spare);
         target.entries.clear();
         target.ranges.clear();

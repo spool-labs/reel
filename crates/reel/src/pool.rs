@@ -68,6 +68,8 @@ pub struct Pool<Item> {
     last_peak: AtomicUsize,
     /// What a take that finds too few ready items and some away calls: it asks the job to bring them back and waits once
     on_short: OnceLock<ShortWake>,
+    /// What a put calls while a take waits on the job, so an item a caller gives back ends that wait
+    on_put: OnceLock<ShortWake>,
     /// How an item away comes back, set at the job's first idle step, for a take whose asks the job never answered
     take_back: OnceLock<fn(&mut Item) -> usize>,
     /// Items takes brought back themselves after the job left their asks unanswered, which a running store never sees
@@ -76,9 +78,14 @@ pub struct Pool<Item> {
     self_brought_bytes: AtomicU64,
 }
 
-/// The call a pool makes when a take finds too few ready items and some away: it wakes the job and waits until it brings some back
-/// or a short time passes, through the store's own wait, so a simulation runs the job meanwhile
-pub struct ShortWake(pub crate::pool_room::GrowWake);
+/// What a short take calls with its own check: the call reads its wait's count, returns at once when the check passes, and else
+/// wakes the job and waits until it or a put moves the count, or a short time passes. The check comes after the count, so an item
+/// put back between the take's look and its wait ends the wait
+pub type ShortWait = std::sync::Arc<dyn Fn(&dyn Fn() -> bool) + Send + Sync>;
+
+/// The call a pool makes when a take finds too few ready items and some away: it wakes the job and waits until it brings some back,
+/// a caller puts one back, or a short time passes, through the store's own wait, so a simulation runs the job meanwhile
+pub struct ShortWake(pub ShortWait);
 
 impl std::fmt::Debug for ShortWake {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -181,6 +188,7 @@ impl<Item> Pool<Item> {
             take_back: OnceLock::new(),
             self_brought: AtomicU64::new(0),
             self_brought_bytes: AtomicU64::new(0),
+            on_put: OnceLock::new(),
         };
         // some platforms set a lock up at its first use, and that's a job for open
         for slot in &pool.slots {
@@ -292,9 +300,10 @@ impl<Item> Pool<Item> {
         None
     }
 
-    /// Set what a take calls when too few items are ready and some are away
-    pub fn set_on_short(&self, wake: crate::pool_room::GrowWake) {
+    /// Set what a take calls when too few items are ready and some are away, and what a put calls while one waits
+    pub fn set_on_short(&self, wake: ShortWait, on_put: ShortWait) {
         let _set = self.on_short.set(ShortWake(wake));
+        let _set = self.on_put.set(ShortWake(on_put));
     }
 
     /// Wait for the job to bring items back while fewer than a take needs are free and some are away. The wait is bounded, and a
@@ -307,11 +316,12 @@ impl<Item> Pool<Item> {
             return;
         }
         self.asking.fetch_add(count, Ordering::AcqRel);
+        let is_served = || self.away_count.load(Ordering::Acquire) == 0 || self.free_count() >= count;
         for _ask in 0..MOST_ASKS {
-            if self.away_count.load(Ordering::Acquire) == 0 || self.free_count() >= count {
+            if is_served() {
                 break;
             }
-            (wake.0)();
+            (wake.0)(&is_served);
         }
         self.asking.fetch_sub(count, Ordering::AcqRel);
         // a job that can't run, a stopping store's or a simulation's that runs no job inside a wait, never answers, and the take
@@ -353,6 +363,13 @@ impl<Item> Pool<Item> {
                 {
                     *held = item.take();
                     self.free.fetch_add(1, Ordering::AcqRel);
+                    drop(held);
+                    // a take waiting on the job for an item ends its wait on this one
+                    if self.asking.load(Ordering::Acquire) > 0
+                        && let Some(wake) = self.on_put.get()
+                    {
+                        (wake.0)(&|| true);
+                    }
                     return;
                 }
             }

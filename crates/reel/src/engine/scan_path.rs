@@ -226,7 +226,10 @@ impl<Backend: Io> EngineState<Backend> {
             let many = if tries >= MOST_READ_TRIES && scan.point.is_none() { self.many_read(volume) } else { None };
             let pinned = many.and_then(|many| many.pin.map(|slot| (many, slot)));
             let held = pinned.map(|(many, slot)| HeldPin { state: self, slot, counts: many.counts });
+            // a step that kept losing its list to seals holds the next publish off for one try, unless a publish already waits
+            let held_try = directory.filter(|_directory| tries >= MOST_READ_TRIES).and_then(|directory| directory.holds.hold_try());
             let outcome = self.try_step(ReadOn::new(device, volume), directory, scan, pinned.map(|(many, _slot)| many.point), key, want.reborrow()).await;
+            drop(held_try);
             drop(held);
             match self.counted(outcome)? {
                 StepOutcome::Answer(step) => {

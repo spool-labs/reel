@@ -450,6 +450,8 @@ pub struct Volume<Backend: Io> {
     pub idle_seals: AtomicU64,
     /// Bytes claims took and gave up without landing: a gap in the segment, or a record with no row
     pub unlanded_bytes: AtomicU64,
+    /// Claims of bytes dropped with no rows landed, whether their bytes went back or stayed a gap
+    pub claims_unlanded: AtomicU64,
     /// Whether the record cache can hold most of the volume's live records, so scans read values from it and keep what they
     /// read, and whether that was weighed since open. Each summary save weighs it again, since only a seal, a merge or an
     /// unlink moves the live records

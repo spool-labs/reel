@@ -1029,24 +1029,34 @@ pub fn start_jobs<Backend: Io>(state: &Arc<EngineState<Backend>>) -> Result<(), 
     let _set = state.reserve_task.set(task);
     // a take that finds every ready buffer out while some are away wakes the reserve job, which brings them back
     let weak = Arc::downgrade(state);
-    let wake: crate::pool_room::GrowWake = Arc::new(move || {
+    let wake: crate::pool::ShortWait = Arc::new(move |is_served: &dyn Fn() -> bool| {
         if let Some(state) = weak.upgrade() {
+            // the count comes before the take's check, so an item put back after the check moves it and ends the wait
             let seen = state.buffers_line.seen();
+            if is_served() {
+                return;
+            }
             if let Some(task) = state.reserve_task.get() {
                 task.wake();
             }
             state.io.wait_on(&state.buffers_line, seen, crate::engine::reports::SLOT_WAIT);
         }
     });
-    state.record_readers.set_on_short(Arc::clone(&wake));
-    state.footer_readers.set_on_short(Arc::clone(&wake));
-    state.job_footer_readers.set_on_short(Arc::clone(&wake));
-    state.ring_record_readers.set_on_short(Arc::clone(&wake));
-    state.ring_footer_readers.set_on_short(Arc::clone(&wake));
-    state.batch_rows.set_on_short(Arc::clone(&wake));
-    state.batch_records.set_on_short(Arc::clone(&wake));
-    state.batch_lengths.set_on_short(Arc::clone(&wake));
-    state.read_pool.scans.set_on_short(wake);
+    let weak = Arc::downgrade(state);
+    let on_put: crate::pool::ShortWait = Arc::new(move |_is_served: &dyn Fn() -> bool| {
+        if let Some(state) = weak.upgrade() {
+            state.buffers_line.wake();
+        }
+    });
+    state.record_readers.set_on_short(Arc::clone(&wake), Arc::clone(&on_put));
+    state.footer_readers.set_on_short(Arc::clone(&wake), Arc::clone(&on_put));
+    state.job_footer_readers.set_on_short(Arc::clone(&wake), Arc::clone(&on_put));
+    state.ring_record_readers.set_on_short(Arc::clone(&wake), Arc::clone(&on_put));
+    state.ring_footer_readers.set_on_short(Arc::clone(&wake), Arc::clone(&on_put));
+    state.batch_rows.set_on_short(Arc::clone(&wake), Arc::clone(&on_put));
+    state.batch_records.set_on_short(Arc::clone(&wake), Arc::clone(&on_put));
+    state.batch_lengths.set_on_short(Arc::clone(&wake), Arc::clone(&on_put));
+    state.read_pool.scans.set_on_short(wake, on_put);
     // a pool with less than one extent free wakes the job, which grows it on its own thread
     let engine = Arc::downgrade(state);
     let wake: GrowWake = Arc::new(move || {
@@ -2003,6 +2013,7 @@ pub fn build_volume<Backend: Io>(context: &VolumeContext<'_, Backend>, index: us
         bytes_since_sync: AtomicU64::new(0),
         idle_seals: AtomicU64::new(0),
         unlanded_bytes: AtomicU64::new(0),
+        claims_unlanded: AtomicU64::new(0),
         scans_use_cache: AtomicBool::new(false),
         is_scan_cache_weighed: AtomicBool::new(false),
         rooms_given_back: AtomicU64::new(0),

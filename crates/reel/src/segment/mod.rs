@@ -16,4 +16,5 @@ pub mod summary_orders;
 pub mod row_block;
 pub mod summary_bytes;
 pub mod segment_tail;
+pub mod step_holds;
 pub mod varint;

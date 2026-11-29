@@ -627,6 +627,71 @@ fn bursts_between_batches_show() {
 // tries a timed slot wake gets before the test gives up on a host too loaded to time it
 const SLOT_WAKE_TRIES: usize = 20;
 
+// sixteen writers of batches on one open segment, while a thread holds the slot's writing turn in spells as a slow send on a busy box
+// does, so the rows group fills. Each writer takes the group's room before its bytes, so one that finds the group full gives no
+// claim up, and none stands as a gap behind another's
+#[test]
+fn writers_behind_a_held_turn_give_no_claim_up() {
+    let root = scratch_root().join("held-turn");
+    fs::create_dir_all(&root).expect("create");
+    let mut config = config(&root, BUDGET);
+    config.volumes[0].open_segments = Some(1);
+    let store = ReelStore::open(PlainIo::for_tests(), &config).expect("open");
+    store.put(META, b"first", b"value").expect("put");
+    let is_done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let holder = scope.spawn(|| {
+            let state = &store.state;
+            while !is_done.load(Ordering::Acquire) {
+                let slot = reel::guard::hold(&state.volumes[0].claims).open.first().map(|segment| segment.slot);
+                if let Some(slot) = slot
+                    && state.try_writing_turn(slot)
+                {
+                    let turn = reel::engine::write_path::WritingTurn { state: &**state, index: slot.0 as usize };
+                    thread::sleep(TURN_SPELL);
+                    drop(turn);
+                }
+                thread::sleep(TURN_GAP);
+            }
+        });
+        let writers: Vec<_> = (0..FULL_GROUP_WRITERS)
+            .map(|writer| {
+                let store = &store;
+                scope.spawn(move || {
+                    let mut batch = reel_core::write_batch::WriteBatch::new();
+                    for round in 0..FULL_GROUP_PUTS / FULL_GROUP_BATCH {
+                        batch.clear();
+                        for number in 0..FULL_GROUP_BATCH {
+                            batch.put(META, format!("w{writer:02}-{round:05}-{number:04}").as_bytes(), &[7; 100]);
+                        }
+                        store.write_batch(&batch).expect("batch");
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("writer");
+        }
+        is_done.store(true, Ordering::Release);
+        holder.join().expect("holder");
+    });
+    let volume = &store.state.volumes[0];
+    let unlanded = volume.unlanded_bytes.load(Ordering::Acquire);
+    let given_up = volume.claims_unlanded.load(Ordering::Acquire);
+    assert_eq!(given_up, 0, "writers behind a held turn gave up {given_up} claims and left {unlanded} bytes unlanded");
+    store.close().expect("close");
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}
+
+// writers, rows each and rows a batch that share one open segment's rows group
+const FULL_GROUP_WRITERS: u64 = 16;
+const FULL_GROUP_PUTS: u64 = 20_000;
+const FULL_GROUP_BATCH: u64 = 256;
+// how long the holder keeps the slot's writing turn, and the time between its spells
+const TURN_SPELL: Duration = Duration::from_millis(3);
+const TURN_GAP: Duration = Duration::from_micros(200);
+
 // a writer that waits for an open slot sleeps until a slot frees or another writer makes a segment, up to SLOT_WAIT, and not the
 // hundred microseconds a wait on the store's progress takes; a slot that freed after the writer read the line ends the wait at once
 #[test]

@@ -230,3 +230,65 @@ fn quiet_windows_send_items_away_past_two_peaks() {
     let brought = pool.step_idle(false);
     assert_eq!(brought.brought, 0, "nothing asked, and items came back");
 }
+
+// the one ready item is out and the rest are away. A take asks as the store's takes do: it reads the buffers line, checks, wakes the
+// job and waits on the line for at most SLOT_WAIT. Once the take sleeps, another caller hands its item back and no job runs, and the
+// take comes back well inside the wait
+#[test]
+fn a_sleeping_take_wakes_on_an_item_handed_back() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use reel::engine::reports::SLOT_WAIT;
+    use reel::io::wake_line::WakeLine;
+
+    let mut slow = 0;
+    for _round in 0..SLEEPING_TAKES {
+        let pool = Pool::new((0..2).map(|_item| vec![0_u8; 64 * 1024]).collect::<Vec<_>>());
+        for _window in 0..3 {
+            let _moves = pool.step_idle(true);
+        }
+        assert_eq!(pool.away_count(), 1, "the quiet windows left no item away");
+        let line = Arc::new(WakeLine::new());
+        let sleeps = Arc::new(AtomicU64::new(0));
+        let wake: ShortWait = {
+            let (line, sleeps) = (Arc::clone(&line), Arc::clone(&sleeps));
+            Arc::new(move |is_served: &dyn Fn() -> bool| {
+                let seen = line.seen();
+                if is_served() {
+                    return;
+                }
+                sleeps.fetch_add(1, Ordering::AcqRel);
+                line.wait(seen, SLOT_WAIT);
+            })
+        };
+        let on_put: ShortWait = {
+            let line = Arc::clone(&line);
+            Arc::new(move |_is_served: &dyn Fn() -> bool| line.wake())
+        };
+        pool.set_on_short(wake, on_put);
+        let held = pool.take();
+        thread::scope(|scope| {
+            let taker = scope.spawn(|| {
+                let item = pool.take();
+                let done = std::time::Instant::now();
+                pool.give_back(item);
+                done
+            });
+            wait_until(|| sleeps.load(Ordering::Acquire) > 0, "the take never slept");
+            // the take is on its way into the line's wait, and a millisecond is far more than it needs to get there
+            thread::sleep(Duration::from_millis(1));
+            let put_at = std::time::Instant::now();
+            pool.give_back(held);
+            let done = taker.join().expect("taker");
+            if done.saturating_duration_since(put_at) > SLOT_WAIT / 4 {
+                slow += 1;
+            }
+        });
+    }
+    // a loaded host can hold a woken thread off the CPU past the bar now and then, and with no wake on a put every round is slow
+    assert!(slow <= SLEEPING_TAKES / 5, "{slow} of {SLEEPING_TAKES} takes slept on past an item handed back");
+}
+
+// rounds of a take asleep on the job when an item comes back
+const SLEEPING_TAKES: u32 = 50;

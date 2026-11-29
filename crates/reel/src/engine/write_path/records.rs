@@ -92,6 +92,12 @@ impl<Backend: Io> EngineState<Backend> {
         loop {
             let claim = self.claim(volume, &request)?;
             let (slot, place) = (claim.slot, claim.first_place());
+            // a full index sends the writer to wait before its record goes in the window, so no record sits there with no row
+            if !self.index.has_room(write.column, write.key, slot) {
+                drop(claim);
+                self.wait_for_index(write.column, write.key, slot)?;
+                continue;
+            }
             let head = head_at(place);
             let Some(offset) = self.try_window(slot, [&head, payload], size) else {
                 // a writer that sleeps or writes with a ticket stops the mark for every writer behind it
@@ -116,7 +122,12 @@ impl<Backend: Io> EngineState<Backend> {
             };
             let queue = &self.queues[slot.0 as usize];
             if !self.index.insert(write.column, write.key, &row, Some(write.value)) {
-                hold(queue).reserved -= size;
+                // the index filled since the look: the record comes back out of the window while it is still the last there
+                {
+                    let mut guard = hold(queue);
+                    guard.reserved -= size;
+                    let _is_taken = self.windows[slot.0 as usize][guard.live_window].take_back(offset, length.0 as usize);
+                }
                 drop(claim);
                 self.wait_for_index(write.column, write.key, slot)?;
                 continue;
@@ -574,6 +585,12 @@ impl<Backend: Io> EngineState<Backend> {
         loop {
             let claim = self.claim(volume, &request)?;
             let (slot, place) = (claim.slot, claim.first_place());
+            // as for a value, a full index sends the writer to wait before the record goes in the window
+            if !self.index.has_room(column, start, slot) {
+                drop(claim);
+                self.wait_for_index(column, start, slot)?;
+                continue;
+            }
             let head = record.head(self.record_key, place);
             let Some(offset) = self.try_window(slot, [&head, end], size) else {
                 drop(claim);
@@ -593,7 +610,11 @@ impl<Backend: Io> EngineState<Backend> {
             };
             let queue = &self.queues[slot.0 as usize];
             if !self.index.insert(column, start, &row, None) {
-                hold(queue).reserved -= size;
+                {
+                    let mut guard = hold(queue);
+                    guard.reserved -= size;
+                    let _is_taken = self.windows[slot.0 as usize][guard.live_window].take_back(offset, length.0 as usize);
+                }
                 drop(claim);
                 self.wait_for_index(column, start, slot)?;
                 continue;

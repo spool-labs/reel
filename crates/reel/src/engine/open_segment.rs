@@ -194,6 +194,17 @@ impl RecordWindow {
         offset
     }
 
+    /// Take the last record pushed back out, when it is the one at this offset of this many bytes, and say whether it was. Only the
+    /// queue lock's holder may do this, as a push. No row points at a record taken back, so its room is the next push's
+    pub fn take_back(&self, offset: FileOffset, length: usize) -> bool {
+        let used = self.used();
+        let is_last = used >= length && self.start().0 + (used - length) as u64 == offset.0;
+        if is_last {
+            self.used.store(used - length, Ordering::Release);
+        }
+        is_last
+    }
+
     /// Lend the window's records for a write call, with no copy
     ///
     /// # Safety

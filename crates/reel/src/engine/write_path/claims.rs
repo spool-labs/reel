@@ -104,16 +104,10 @@ impl<Backend: Io> EngineState<Backend> {
         size: usize,
         is_late: bool,
     ) -> Result<(Claim<'state, Backend>, RowRoom<'state>), StoreError> {
-        loop {
-            let claim = self.claim_late(volume, request, is_late)?;
-            if self.try_reserve(claim.slot, size) {
-                let queue = &self.queues[claim.slot.0 as usize];
-                return Ok((claim, RowRoom { queue, size }));
-            }
-            let slot = claim.slot;
-            drop(claim);
-            self.send_rows(slot)?;
-        }
+        // the room comes before the claim's bytes and places, so a full group sends with no claim given up behind another's
+        let claim = self.claim_reserving(volume, request, is_late, Some(size))?;
+        let queue = &self.queues[claim.slot.0 as usize];
+        Ok((claim, RowRoom { queue, size }))
     }
 
     /// Put a row in the write index and the rows queue, or in neither, with room held for it
@@ -269,6 +263,18 @@ impl<Backend: Io> EngineState<Backend> {
         request: &ClaimRequest,
         is_late: bool,
     ) -> Result<Claim<'state, Backend>, StoreError> {
+        self.claim_reserving(volume, request, is_late, None)
+    }
+
+    /// Claim as `claim_late` does, first holding this many bytes of the picked segment's rows group. A full group sends its rows
+    /// with no claim taken and the pick goes round, and a claim that can't take its places gives the held bytes back
+    pub fn claim_reserving<'state>(
+        &'state self,
+        volume: &'state Volume<Backend>,
+        request: &ClaimRequest,
+        is_late: bool,
+        rows_room: Option<usize>,
+    ) -> Result<Claim<'state, Backend>, StoreError> {
         // a volume with no group has nowhere to put a mark, and a pick for one would wait for a group that never opens
         if request.mark.is_some() && volume.most_groups == 0 {
             return Err(StoreError::NoLifetimeGroups { volume: volume.id });
@@ -329,10 +335,23 @@ impl<Backend: Io> EngineState<Backend> {
                     continue;
                 }
 
+                // the rows room under the claims lock, which comes before the queue's lock here as in switch_window
+                let slot = claims.open[index].slot;
+                if let Some(size) = rows_room
+                    && !self.try_reserve(slot, size)
+                {
+                    drop(claims);
+                    self.send_rows(slot)?;
+                    continue;
+                }
                 if is_late {
                     return Ok(self.take_claim(claims, volume, index, request, None));
                 }
                 let Some(ticket) = volume.order.try_claim(request.rows) else {
+                    // the room goes back under the claims lock, while the segment can't seal and its slot can't start another
+                    if let Some(size) = rows_room {
+                        hold(&self.queues[slot.0 as usize]).reserved -= size;
+                    }
                     // the ring frees when claims end, and ending one needs this lock, and so does a raise
                     drop(claims);
                     if self.places.is_past_limit(request.rows) {

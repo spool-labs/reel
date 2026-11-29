@@ -30,6 +30,16 @@ pub const MOST_SCAN_SOURCES: usize = 64;
 pub const HELD_SOURCE_BLOCKS: usize = 8;
 /// A generation no directory has, so a scan seats itself at its next step
 pub const NO_GENERATION: u64 = u64::MAX;
+/// The causes a scan step's try comes back moved for
+pub const MOVE_CAUSES: usize = 4;
+/// A sorted drop or mark moved under the step
+pub const MOVED_BY_INDEX: usize = 0;
+/// A seal landed between the step's two looks
+pub const MOVED_BY_SEAL: usize = 1;
+/// The record moved before the step read it
+pub const MOVED_BY_RECORD: usize = 2;
+/// A record check failed under a free
+pub const MOVED_BY_FREE: usize = 3;
 /// A leaf of the scan's tree with no source
 const NO_SOURCE: u16 = u16::MAX;
 
@@ -326,6 +336,9 @@ pub struct ScanState {
     /// and when the scan goes back
     pub sorted_scan_keys: u64,
     pub corrupt_steps: u64,
+    /// A step's tries that came back moved, by cause: a sorted drop or mark, a seal between its looks, a record that moved, and a
+    /// record check under a free. The refusal of a step that kept moving says them
+    pub moved_by: [u32; MOVE_CAUSES],
     pub held_values: u64,
     pub window: ScanWindows,
     /// A sorted column's sealed keys from its index, graves among them, the next at `sorted_next`
@@ -706,6 +719,7 @@ impl ScanState {
             batched: 0,
             sorted_scan_keys: 0,
             corrupt_steps: 0,
+            moved_by: [0; MOVE_CAUSES],
             held_values: 0,
             window: ScanWindows::new(),
             batch: ScanBatch::new(widest_key),

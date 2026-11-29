@@ -38,6 +38,8 @@ const TICK: Nanoseconds = Nanoseconds(1_000_000);
 const LOOK_APART: Nanoseconds = Nanoseconds(100_000_000);
 const STEPS: u64 = 400_000;
 const KEYS: u64 = 2_000;
+// rounds of late keys a test puts past a mark until one finds no room
+const LATE_ROUNDS: u64 = 4;
 const CAPACITY: RowCount = RowCount(100_000);
 const SMALL_CAPACITY: RowCount = RowCount(300);
 const CHURN_SEEDS: u64 = 6;
@@ -745,10 +747,23 @@ fn graves_stay_while_a_mark_stands() {
         seal_all_but(&store, &io, older);
     }
     assert!(index().mark().is_some_and(|mark| mark > older));
-    let late = key(u64::MAX / 2);
-    store.put(COLUMN, &late, b"past the mark").expect("put");
-    seal_all_but(&store, &io, older);
-    assert_eq!(entry(&store, &late), None, "the late value found no room");
+    // a seal gives a row past the mark its entry when the row's leaf has room, so late keys go in by the round until one finds none
+    let (mut late, mut roomy) = (None, None);
+    for round in 0..LATE_ROUNDS {
+        let first = u64::MAX / 2 + round * KEYS;
+        for number in first..first + KEYS {
+            store.put(COLUMN, &key(number), b"past the mark").expect("put");
+        }
+        seal_all_but(&store, &io, older);
+        late = (first..first + KEYS).map(key).find(|late| entry(&store, late).is_none());
+        roomy = roomy.or_else(|| (first..first + KEYS).map(key).find(|late| entry(&store, late).is_some()));
+        if late.is_some() {
+            break;
+        }
+    }
+    let late = late.expect("a late value found no room");
+    // a late value with an entry past the mark takes its grave below the mark too, and reads as deleted the same way
+    let roomy = roomy.expect("a late value found room");
     for number in 0..filled {
         store.delete(COLUMN, &key(number)).expect("delete");
     }
@@ -756,10 +771,12 @@ fn graves_stay_while_a_mark_stands() {
     let mut batch = WriteBatch::new();
     batch.set_mark(MARK);
     batch.delete(COLUMN, &late);
+    batch.delete(COLUMN, &roomy);
     store.write_batch(&batch).expect("batch");
     seal_all(&store, &io);
     assert!(index().mark().is_some_and(|mark| mark > older), "the mark stays past the older segment");
-    assert_eq!(read(&store, &late), None);
+    assert_eq!(read(&store, &late), None, "the late value with no entry came back");
+    assert_eq!(read(&store, &roomy), None, "the late value with an entry came back");
     for number in (0..filled).step_by(97) {
         assert_eq!(read(&store, &key(number)), None);
     }

@@ -438,11 +438,12 @@ impl EngineSizing {
         }
     }
 
-    /// Size a reader's write index for twice the open rows its listing found, and give the rest to the record cache. Past what
-    /// the writer's share holds the index stays at that share, and rows past it refuse the load as they always have
+    /// Size a reader's write index for twice the open rows its listing found in each shard, and give the rest to the record cache.
+    /// The versions of one key all go to one shard, so every shard takes room for all of them. Past what the writer's share holds
+    /// the index stays at that share, and rows past it refuse the load as they always have
     pub fn for_open_rows(self, rows: RowCount) -> Self {
         let planned_rows = self.segment_rows.0 * 8 / SEAL_ROWS_EIGHTHS;
-        let wanted_rows = rows.0.saturating_mul(OPEN_ROWS_GROWTH);
+        let wanted_rows = rows.0.saturating_mul(OPEN_ROWS_GROWTH).saturating_mul(SHARD_COUNT as u64);
         if wanted_rows >= planned_rows {
             return self;
         }

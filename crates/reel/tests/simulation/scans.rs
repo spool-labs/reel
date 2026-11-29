@@ -168,6 +168,46 @@ fn open_rows() {
     store.close().expect("close");
 }
 
+// a walk off any sorted index stands its heads at each batch's point, so an open row put after one batch and before the next, ahead
+// of a head that stood since, comes in the later batch
+#[test]
+fn open_rows_put_between_batches_come_in_the_next() {
+    let io = SimulatedIo::new(Seed(40));
+    let store = open(&io);
+    for number in 0..BETWEEN_KEYS {
+        store.put(COLUMN, &key(number * 4), b"sealed").expect("put");
+    }
+    seal(&store, &io);
+    // a few open keys near the end give every shard's head a key far ahead of the walk
+    for number in BETWEEN_KEYS - 40..BETWEEN_KEYS {
+        store.put(COLUMN, &key(number * 4 + 2), b"far").expect("put");
+    }
+    let mut scan = store.iter_from(COLUMN, b"", Direction::Ascending).expect("scan");
+    let (mut name, mut value) = (Vec::new(), Vec::new());
+    assert_eq!(scan.next_row(&mut name, &mut value).expect("step"), ScanStep::Found);
+    // the first batch located its keys; these land between the sealed keys past it, before the heads' far keys
+    let between: Vec<u64> = (LATER_FROM..BETWEEN_KEYS - 40).map(|number| number * 4 + 1).collect();
+    for number in &between {
+        store.put(COLUMN, &key(*number), b"between").expect("put");
+    }
+    let mut found = Vec::new();
+    loop {
+        match scan.next_row(&mut name, &mut value).expect("step") {
+            ScanStep::Found => found.push(name.clone()),
+            ScanStep::Corrupt => panic!("a corrupt record"),
+            ScanStep::End => break,
+        }
+    }
+    let missed: Vec<u64> = between.iter().copied().filter(|number| !found.contains(&key(*number))).collect();
+    assert!(missed.is_empty(), "{} keys put before their batch were passed, the first {:?}", missed.len(), missed.first());
+    drop(scan);
+    store.close().expect("close");
+}
+
+// sealed keys a walk meets in batches, and the key past which every batch locates after the puts between
+const BETWEEN_KEYS: u64 = 4_000;
+const LATER_FROM: u64 = 600;
+
 // sealed rows and open rows merge, a newer row or grave in either place wins, and a key comes once
 #[test]
 fn sealed_and_open() {

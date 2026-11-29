@@ -251,7 +251,6 @@ fn an_empty_write_index_gives_its_rooms_back() {
         settle(&io);
     }
     let held: usize = store.state.index.rooms().iter().map(|room| room.committed()).sum();
-    for room in store.state.index.rooms().iter().filter(|room| room.committed() > 0) { eprintln!("DBG room committed {} used {} extent {} trimmed? share {}", room.committed(), room.used(), room.extent(), room.share()); }
     assert_eq!(held, 0, "the empty write index kept {held} B of pages");
     for number in 0..KEYS {
         store.put(COLUMN, format!("key-{number:04}").as_bytes(), b"second").expect("put after the quiet spell");

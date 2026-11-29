@@ -14,7 +14,7 @@ use reel_core::units::{ByteCount, FileOffset, RowCount, WritePlace};
 use crate::engine::engine_state::{EngineState, SlotPin};
 use crate::engine::open_segment::MOST_WINDOW_RECORD_BYTES;
 use crate::engine::read_path::{HeldPin, KeyRead, Located, MOST_READ_TRIES, RecordWant, SealedRow, newest_located, newest_of};
-use crate::engine::scan_state::{
+use crate::engine::scan_state::{MOVE_CAUSES, MOVED_BY_FREE, MOVED_BY_INDEX, MOVED_BY_RECORD, MOVED_BY_SEAL, 
     BatchEntry, BatchRow, BlockTake, JOIN_GAP, MOST_BATCH_RECORD, MOST_BATCH_RUNS, MOST_WINDOW_RECORD, NO_GENERATION, NO_CHANGES, ScanBatch, batch_room,
     SCAN_CACHE_PARTS, SEAT_BATCH, ScanRange, ScanState, ScanWindows, SegmentSource, ShardHead,
     FIRST_UNTOLD_KEYS, KeyFrom, SCAN_BATCH_KEYS, held_in, index_of_word, key_in, seek_together, under_prefix,
@@ -218,6 +218,7 @@ impl<Backend: Io> EngineState<Backend> {
             return Ok(step);
         }
         let mut tries = 0;
+        scan.moved_by = [0; MOVE_CAUSES];
         loop {
             if self.is_stopping.load(Ordering::Acquire) {
                 return Err(StoreError::Closed);
@@ -237,7 +238,15 @@ impl<Backend: Io> EngineState<Backend> {
                     tries += 1;
                     scan.generation = NO_GENERATION;
                     if tries > 2 * MOST_READ_TRIES {
-                        return self.refuse_read();
+                        self.cues.note_refused_read();
+                        let [index, seal, record, free] = scan.moved_by;
+                        return Err(StoreError::Io {
+                            action: "reading a key whose segments keep moving",
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                format!("a step moved {tries} times: a sorted drop or mark {index}, a seal between its looks {seal}, a record that moved {record}, a check under a free {free}"),
+                            ),
+                        });
                     }
                 },
             }
@@ -289,6 +298,7 @@ impl<Backend: Io> EngineState<Backend> {
                 // a drop moves its count before it empties a part, so a batch read beside one sees the count here and seeks again
                 if index.drops_seen() != scan.sorted_drops || index.mark().is_some() {
                     scan.is_off_index = true;
+                    scan.moved_by[MOVED_BY_INDEX] += 1;
                     return Ok(StepOutcome::Moved);
                 }
             },
@@ -396,6 +406,7 @@ impl<Backend: Io> EngineState<Backend> {
         // a seal moves rows from the index to a segment this walk hasn't seated, and both of its looks must see one list
         let is_same_list = at.directory.is_none_or(|directory| directory.generation() == at.generation);
         if !is_same_list {
+            scan.moved_by[MOVED_BY_SEAL] += 1;
             return Ok(StepOutcome::Moved);
         }
 
@@ -437,11 +448,15 @@ impl<Backend: Io> EngineState<Backend> {
         let is_bad = matches!(answer, Err(StoreError::Corruption { .. }));
         // a free can only fail a record check: its row was replaced, and the next try finds the replacement
         if is_bad && !is_pinned && !self.has_outlived(counts, true) {
+            scan.moved_by[MOVED_BY_FREE] += 1;
             return Ok(StepOutcome::Moved);
         }
         let step = match answer {
             Ok(true) => ScanStep::Found,
-            Ok(false) => return Ok(StepOutcome::Moved),
+            Ok(false) => {
+                scan.moved_by[MOVED_BY_RECORD] += 1;
+                return Ok(StepOutcome::Moved);
+            },
             Err(StoreError::Corruption { .. }) => ScanStep::Corrupt,
             Err(error) => return Err(error),
         };
@@ -470,8 +485,9 @@ impl<Backend: Io> EngineState<Backend> {
         let point = scan.point.unwrap_or_else(|| self.read_point(volume));
         scan.batch.point = point;
         volume.between_batch_point_and_seat();
-        // each head stands at the batch's point: a shard whose count read after the point hasn't moved keeps its head
-        if scan.is_on_index && point > scan.heads_mark {
+        // each head stands at the batch's point, on the index or off it: a shard whose count read after the point hasn't moved keeps
+        // its head, and any other descends again, so a row that landed before the point and ahead of a standing head comes in
+        if point > scan.heads_mark {
             for (shard, head) in scan.heads.iter_mut().enumerate() {
                 if head.is_placed && head.changes == self.index.change_count(shard) {
                     head.placed_at = head.placed_at.max(point);

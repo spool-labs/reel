@@ -441,10 +441,31 @@ fn open_rows_past_the_budget_refuse_the_view() {
     land_rows(&io);
     let is_too_many = |outcome: Result<(), StoreError>| matches!(outcome, Err(StoreError::Io { source, .. }) if source.to_string().contains("open rows don't fit"));
     let refreshed = viewer.refresh();
+    // the refusal says how far the replay got and which column's row didn't fit, so a refusal beside a live node can be read
+    let said = format!("{refreshed:?}");
+    assert!(said.contains("open rows in segment") && said.contains("a row of column 1") && said.contains("rows, "), "{said}");
     assert!(is_too_many(refreshed), "a refresh took the open rows in");
     assert!(is_too_many(ReelStore::open_read_only(io.clone(), &small).map(|_view| ())), "an open took the open rows in");
     store.close().expect("close");
 }
+
+// a view holds a writer's open versions of one key, all in one shard, with the writer's own budget
+#[test]
+fn a_view_holds_many_versions_of_one_key() {
+    let io = SimulatedIo::new(Seed(35));
+    let store = open(&io);
+    for version in 0..CURSOR_VERSIONS {
+        store.put(COLUMN, &key(0), &version.to_le_bytes()).expect("put");
+    }
+    land_rows(&io);
+    let viewer = view(&io);
+    assert_eq!(read(&viewer, &key(0)).as_deref(), Some(&(CURSOR_VERSIONS - 1).to_le_bytes()[..]));
+    viewer.close().expect("close");
+    store.close().expect("close");
+}
+
+// versions of one key a writer holds open, past what one shard of a view sized for them spread over every shard takes
+const CURSOR_VERSIONS: u64 = 20_000;
 
 // keys a writer has out once it has added more past the first ones
 const GROWN_KEYS: u64 = 20_000;

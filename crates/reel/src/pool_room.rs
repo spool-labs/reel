@@ -216,6 +216,10 @@ struct PageState {
     has_free: Vec<u64>,
     in_use_total: u32,
     ready_pages: u32,
+    /// Free pages batches have been promised
+    held: u32,
+    /// Batches holding room here now. No extent leaves the room while one does
+    holders: u32,
 }
 
 /// The pages a paged pool takes from its room
@@ -374,6 +378,8 @@ impl PoolRoom {
                 in_use: vec![0; extent_count],
                 has_free: vec![0; extent_count.div_ceil(64)],
                 in_use_total: 0,
+                held: 0,
+                holders: 0,
                 ready_pages: 0,
             }),
             free_now: AtomicU32::new(0),
@@ -863,14 +869,43 @@ impl PoolRoom {
         let state = hold(&pages.state);
         // the page lock holds every taker and giver of pages off, and an extent leaves the ready set only under it or under the
         // growing lock, which release_above holds for a room with no pages
-        let extent = (1..self.extent_count).rev().find(|&extent| self.ready.has(extent, Ordering::Acquire) && state.in_use[extent] == 0)?;
+        let extent = (1..self.extent_count).rev().find(|&extent| self.ready.has(extent, Ordering::Acquire) && state.in_use[extent] == 0 && self.leaves_held(pages, &state, extent))?;
         Some(self.take_extent_held(pages, state, extent))
     }
 
     /// Take one extent out when it is ready and holds no page in use
     fn take_extent_if_empty(&self, pages: &RoomPages, extent: usize) -> Option<usize> {
         let state = hold(&pages.state);
-        (extent < self.extent_count && self.ready.has(extent, Ordering::Acquire) && state.in_use[extent] == 0).then(|| self.take_extent_held(pages, state, extent))
+        (extent < self.extent_count && self.ready.has(extent, Ordering::Acquire) && state.in_use[extent] == 0 && self.leaves_held(pages, &state, extent)).then(|| self.take_extent_held(pages, state, extent))
+    }
+
+    /// Check no batch holds room here, so an extent may leave
+    fn leaves_held(&self, _pages: &RoomPages, state: &PageState, _extent: usize) -> bool {
+        state.holders == 0
+    }
+
+    /// Promise this many free pages to a batch, and say whether they were free. No extent leaves the room until it lets go, so the
+    /// batch's rows find the pages and the nodes they were promised whatever the job gives back meanwhile
+    pub fn hold_pages(&self, count: u32) -> bool {
+        let Some(pages) = &self.pages else {
+            return count == 0;
+        };
+        let mut state = hold(&pages.state);
+        if state.ready_pages - state.in_use_total < state.held + count {
+            return false;
+        }
+        state.held += count;
+        state.holders += 1;
+        true
+    }
+
+    /// Let go of the pages a batch held
+    pub fn let_go_pages(&self, count: u32) {
+        if let Some(pages) = &self.pages {
+            let mut state = hold(&pages.state);
+            state.held -= count;
+            state.holders -= 1;
+        }
     }
 
     /// Take an extent out of the ready set under the page lock

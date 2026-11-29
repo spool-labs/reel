@@ -96,8 +96,11 @@ impl WriteIndex {
             let mut shard = self.shards.write(index);
             if shard.nodes.step_idle(is_pressed) {
                 is_given = true;
-                // a shard whose nodes went back holds no key, so its table goes back to its first size too
-                let _shrunk = shard.table.shrink_if_empty();
+                // a shard whose nodes went back holds no key, so its table goes back to its first size too, unless a batch holds room
+                // in it: the batch's rows were checked against the table as it stands
+                if shard.held.rows == 0 {
+                    let _shrunk = shard.table.shrink_if_empty();
+                }
             }
         }
         is_given

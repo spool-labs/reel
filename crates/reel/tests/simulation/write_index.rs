@@ -693,6 +693,83 @@ fn need_pages() {
     }
 }
 
+// the reserve job's node pool step under pressure runs between a batch's hold and its rows, in an index whose rows were all
+// cleaned, so every node is free and no key is in a table. The tables keep the size the batch was checked against
+#[test]
+fn held_room_keeps_the_key_tables_through_a_node_step() {
+    const PROBE: ShardSizing = ShardSizing { pages: PageCount(256), nodes: NodeCount(512), table_slots: 8_192, open_slots: 4, buckets: 4_096 };
+    let index = std::sync::Arc::new(WriteIndex::new(&PROBE, PageCount(8)).expect("build index"));
+    for room in index.rooms() {
+        room.grow_to(room.reserved()).expect("grow");
+    }
+    let tables_first = index.key_tables_in_memory();
+    let keys: Vec<Vec<u8>> = (0..16_000).map(key_of).collect();
+    // rows that fill the shards, with the job's table grow whenever a row finds its table short
+    for (place, key) in keys.iter().enumerate() {
+        let mut tries = 0;
+        while !index.insert(COLUMN, key, &row(place as u64 + 1, SEALED, RowKind::Value), None) {
+            tries += 1;
+            assert!(tries < 32, "row {place} never fit");
+            let _grown = index.grow_key_tables();
+        }
+    }
+    let tables_grown = index.key_tables_in_memory();
+    while !index.clean_slot(SEALED, CLEAN_ALL) {}
+    // a batch of the same keys holds room in every shard, which the grown tables have
+    let mut needs = [ShardNeed::default(); SHARD_COUNT];
+    for key in &keys {
+        needs[shard_of(hash_key(COLUMN, key))].add(key.len());
+    }
+    assert!(index.hold_room(&needs), "the batch found no room in the grown, empty index");
+    let _is_given = index.step_node_pools(true);
+    let tables_after = index.key_tables_in_memory();
+    assert!(tables_grown > tables_first, "the rows grew no table");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (rows, writer) = (keys.clone(), std::sync::Arc::clone(&index));
+    let _thread = std::thread::spawn(move || {
+        let mut lost = 0_u64;
+        for (place, key) in rows.iter().enumerate() {
+            if !writer.insert_held(COLUMN, key, &row(place as u64 + 20_000, STAYING, RowKind::Value)) {
+                lost += 1;
+            }
+            let _sent = sender.send((place as u64, lost));
+        }
+    });
+    let mut last = (0, 0);
+    let is_done = loop {
+        match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(at) => last = at,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break true,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break false,
+        }
+    };
+    assert!(is_done, "held row {} of {} never came back from its insert after the key table shrank under the batch", last.0 + 1, keys.len());
+    assert_eq!(last.1, 0, "held rows were refused after the key table shrank under the batch");
+    assert_eq!(tables_after, tables_grown, "the key tables shrank under a batch that held room in them");
+}
+
+// a batch's held room stays through an idle give-back that runs before its rows go in, in the slab and the nodes alike
+#[test]
+fn held_room_stays_through_an_idle_give_back() {
+    let keys = random_keys(4, NEED_ROWS);
+    let mut need = ShardNeed::default();
+    for key in &keys {
+        need.add(key.len());
+    }
+    let mut shard = WriteShard::new(&BATCH_SIZING).expect("build shard");
+    assert!(shard.hold_room(&need));
+    for room in [shard.slab.room(), shard.nodes.room()] {
+        let _first = room.release_idle(1);
+        let given = room.release_idle(1 + reel::pool_room::DECAY_NANOS);
+        assert_eq!(given, 0, "a room gave back {given} B a batch held");
+    }
+    for (place, key) in keys.iter().enumerate() {
+        let hash = hash_key(COLUMN, key);
+        assert!(shard.insert_held(hash, COLUMN, key, &held_row(place as u64 + 1), true), "row {place} lost its held room");
+    }
+    shard.release_room(&need);
+}
+
 // rows up to the limit the nodes promise always go in, falling keys being the order that leaves every node half full
 #[test]
 fn node_limit() {

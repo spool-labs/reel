@@ -219,11 +219,14 @@ impl WriteShard {
             self.wanted_rows = self.wanted_rows.max(rows);
             return false;
         }
-        let is_slab_short = !self.slab.has_free_pages(pages);
+        // both rooms keep every extent from here until the batch lets go, so its rows find the nodes and pages checked here
+        let _is_held = self.nodes.room().hold_pages(0);
         let are_nodes_short = !self.rows_fit_nodes(rows);
+        let is_slab_short = are_nodes_short || !self.slab.room().hold_pages(need.pages().0);
         if is_slab_short || are_nodes_short {
+            self.nodes.room().let_go_pages(0);
             // the job hears of the pool that is short, as a refused take tells it, so a room an idle trim emptied grows
-            if is_slab_short {
+            if is_slab_short && !self.slab.has_free_pages(pages) {
                 self.slab.room().note_wanted();
             }
             if are_nodes_short {
@@ -281,6 +284,10 @@ impl WriteShard {
     pub fn release_room(&mut self, need: &ShardNeed) {
         self.held.rows -= need.rows;
         self.held.pages = PageCount(self.held.pages.0 - need.pages().0);
+        if need.rows > 0 {
+            self.slab.room().let_go_pages(need.pages().0);
+            self.nodes.room().let_go_pages(0);
+        }
     }
 
     /// Check an empty shard could hold a batch's rows

@@ -217,11 +217,26 @@ impl<Backend: Io> EngineState<Backend> {
             if whole != RowsWalked::Whole {
                 break;
             }
+            let mut refused = None;
             let walked = walk_rows(rows, at, &head, &mut bytes, |row| {
-                Ok(self.replay_row(row, target, recovered, &mut records, &mut value))
+                let is_in = self.replay_row(row, target, recovered, &mut records, &mut value);
+                if !is_in {
+                    refused = Some(row.column);
+                }
+                Ok(is_in)
             })?;
             if walked != RowsWalked::Whole {
-                return Err(Error::other("a writer's open rows don't fit this budget"));
+                let shard = &self.sizing.shard;
+                return Err(Error::other(format!(
+                    "a writer's open rows don't fit this budget: {} of {} open rows in segment {} went in, and a row of column {} didn't. The write index plans {} rows, {} pages and {} nodes a shard",
+                    recovered.row_count.0,
+                    scan.row_count.0,
+                    target.segment.0,
+                    refused.map_or(u8::MAX, |column| column.0),
+                    self.sizing.segment_rows.0,
+                    shard.pages.0,
+                    shard.nodes.0,
+                )));
             }
             recovered.marks = recovered.marks.join(head.marks);
             at = FileOffset(at.0 + head.total_length.0);

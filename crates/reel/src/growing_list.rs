@@ -31,6 +31,8 @@ pub struct GrowingList<Item: Copy> {
     length: usize,
     mapped: usize,
     ready: usize,
+    /// Pages brought in past what a step asks for, so a run of pushes populates once. A list whose whole room is a few pages takes none
+    ahead_pages: usize,
 }
 
 // SAFETY: the list owns its mapping alone, and its items are plain values, so it moves and shares as a slice of them would
@@ -43,7 +45,14 @@ impl<Item: Copy> GrowingList<Item> {
     pub fn reserved(capacity: usize) -> Result<Self> {
         let bytes = (capacity * size_of::<Item>()).next_multiple_of(page_bytes());
         let base = if bytes == 0 { NonNull::dangling() } else { map_room(bytes)?.cast::<Item>() };
-        Ok(Self { base, capacity, length: 0, mapped: bytes, ready: 0 })
+        Ok(Self { base, capacity, length: 0, mapped: bytes, ready: 0, ahead_pages: READY_AHEAD_PAGES })
+    }
+
+    /// Reserve room for this many items, bringing in no page past what each step asks for
+    pub fn reserved_exact(capacity: usize) -> Result<Self> {
+        let mut list = Self::reserved(capacity)?;
+        list.ahead_pages = 0;
+        Ok(list)
     }
 
     /// Bring in the pages this many items take and a step past them, up to the room. A list that has its pages already does nothing
@@ -57,7 +66,7 @@ impl<Item: Copy> GrowingList<Item> {
             return Err(Error::other("populating a growing list failed, as a test asked"));
         }
         let page = page_bytes();
-        let end = (wanted + READY_AHEAD_PAGES * page).next_multiple_of(page).min(self.mapped);
+        let end = (wanted + self.ahead_pages * page).next_multiple_of(page).min(self.mapped);
         let start = self.ready;
         // SAFETY: start and end lie inside the mapping, past every item the list holds, where no reader looks
         let at = unsafe { self.base.as_ptr().cast::<u8>().add(start) };
@@ -70,7 +79,7 @@ impl<Item: Copy> GrowingList<Item> {
     /// Hand back the pages past what this many items take and a step, once the list's length is at or under it
     pub fn give_back_past(&mut self, count: usize) {
         let page = page_bytes();
-        let keep = (self.bytes_for(count.max(self.length)) + READY_AHEAD_PAGES * page).next_multiple_of(page);
+        let keep = (self.bytes_for(count.max(self.length)) + self.ahead_pages * page).next_multiple_of(page);
         if keep >= self.ready {
             return;
         }
@@ -154,7 +163,7 @@ impl<Item: Copy> GrowingList<Item> {
 
 impl<Item: Copy> Default for GrowingList<Item> {
     fn default() -> Self {
-        Self { base: NonNull::dangling(), capacity: 0, length: 0, mapped: 0, ready: 0 }
+        Self { base: NonNull::dangling(), capacity: 0, length: 0, mapped: 0, ready: 0, ahead_pages: READY_AHEAD_PAGES }
     }
 }
 

@@ -618,6 +618,9 @@ impl<Backend: Io> EngineState<Backend> {
                 batched += 1;
                 continue;
             }
+            if span.is_some() && matches!(plan, KeyPlan::Spot(..)) {
+                self.spot.failed_checks.note();
+            }
             // a wide sealed record reads on its own. A spot's record that fails its check may have moved, and so may a
             // batched one, and the key's own read settles both. A record too long for the batch reads under the batch's counts as a
             // single get does, on a column whose leaves hold values and a volume with no damage marked, and lands in a buffer
@@ -886,6 +889,9 @@ impl<Backend: Io> EngineState<Backend> {
         } else {
             self.read_record(ReadOn::new(device, &pin.file), location, (spot.place, Trust::Check), read, want, buf).await? == RecordRead::Valid
         };
+        if !is_valid {
+            self.spot.failed_checks.note();
+        }
         Ok(is_valid.then_some(true))
     }
 

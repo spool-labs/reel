@@ -130,3 +130,19 @@ fn a_shard_coming_back_holds_up_no_visit() {
     drop(held);
     assert_eq!(answer.join().expect("visitor"), (None, false));
 }
+
+// a read counts a hit or a miss, and an insert that pushes out a block read since its bucket's last sweep counts a hot eviction
+#[test]
+fn reads_and_hot_evictions_are_counted() {
+    let cache = BlockCache::new(SHARE, SLOT);
+    let blocks = (SHARE.0 as usize / SLOT * 4) as u32;
+    for offset in 0..blocks {
+        cache.insert(key(offset), b"block");
+        let _read = cache.with(key(offset), <[u8]>::len);
+    }
+    assert_eq!(cache.with(key(blocks), <[u8]>::len), None);
+    assert!(cache.hits.total() > 0 && cache.misses.total() >= 1, "hits {} misses {}", cache.hits.total(), cache.misses.total());
+    assert_eq!(cache.hits.total() + cache.misses.total(), u64::from(blocks) + 1);
+    let hot: u64 = cache.hot_evictions.iter().map(|count| count.load(std::sync::atomic::Ordering::Relaxed)).sum();
+    assert!(hot > 0, "four times the cache's blocks, each read once, pushed out no read block");
+}

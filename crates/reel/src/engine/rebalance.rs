@@ -75,7 +75,9 @@ pub fn cache_present<Backend: Io>(state: &EngineState<Backend>) -> [u64; CACHES]
     let present = |cache: &dyn WholeCache| (cache.shard_count() - cache.absent_shards()) as u64 * cache.shard_bytes() as u64;
     let caches: Vec<&dyn WholeCache> = whole_caches(state).collect();
     let record: u64 = state.record_cache.rooms().iter().map(|room| room.committed() as u64).sum();
-    [present(caches[SPOT_CACHE]), caches[ROW_CACHE..].iter().map(|cache| present(*cache)).sum(), record]
+    // a spot table sits in memory at its size now, under the share a rebalance counts it at
+    let spot = state.spot.tables_in_memory().saturating_sub(state.spot.given_bytes());
+    [spot, caches[ROW_CACHE..].iter().map(|cache| present(*cache)).sum(), record]
 }
 
 /// Check an index wants room: rows past its room that its ceiling can't hold with a step to spare, or less than a step free a step

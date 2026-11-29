@@ -11,6 +11,11 @@ const SHARE: ByteCount = ByteCount(1024 * 1024);
 const KEYS: u64 = 200_000;
 const HOT_KEYS: u64 = 1_000;
 
+// an index brought in whole, as one opened on a store whose keys fill its share
+fn whole(share: ByteCount) -> SpotIndex {
+    SpotIndex::new(share, u64::MAX).expect("spot index")
+}
+
 fn hash_of(number: u64) -> KeyHash {
     hash_key(COLUMN, &number.to_le_bytes())
 }
@@ -27,7 +32,7 @@ fn location(number: u64) -> SpotLocation {
 // a key reads back where it was put, a new location replaces it, and a removed key is gone
 #[test]
 fn spot_round() {
-    let index = SpotIndex::new(SHARE);
+    let index = whole(SHARE);
     let hash = hash_of(1);
 
     assert_eq!(index.lookup(hash), None);
@@ -42,7 +47,7 @@ fn spot_round() {
 // the cache holds its share whatever number of keys goes through it
 #[test]
 fn spot_budget() {
-    let index = SpotIndex::new(SHARE);
+    let index = whole(SHARE);
     let before = index.heap_bytes();
 
     for number in 0..KEYS {
@@ -56,7 +61,7 @@ fn spot_budget() {
 // a key that stays in use outlives a stream of keys read once
 #[test]
 fn hot_keys() {
-    let index = SpotIndex::new(SHARE);
+    let index = whole(SHARE);
     for number in 0..HOT_KEYS {
         index.insert(hash_of(number), &location(number));
     }
@@ -77,7 +82,7 @@ fn hot_keys() {
 // a shard given back answers no lookup and keeps no insert, and it comes back empty and takes keys again
 #[test]
 fn a_shard_given_back_reads_as_missing_and_comes_back_empty() {
-    let index = SpotIndex::new(ByteCount(16 * 1024 * 1024));
+    let index = whole(ByteCount(16 * 1024 * 1024));
     for number in 0..10_000 {
         index.insert(hash_of(number), &location(number));
     }
@@ -107,9 +112,9 @@ fn a_shard_given_back_reads_as_missing_and_comes_back_empty() {
 // a lookup and an insert on a shard that is coming back return at once, with no wait on the fill's lock
 #[test]
 fn a_shard_coming_back_holds_up_no_reader() {
-    let index = std::sync::Arc::new(SpotIndex::new(ByteCount(16 * 1024 * 1024)));
+    let index = std::sync::Arc::new(whole(ByteCount(16 * 1024 * 1024)));
     let number = 5;
-    let shard = reel::index::write_index::shard_of(hash_of(number));
+    let shard = index.table_of(hash_of(number));
     assert!(index.give_back_shard(shard) > 0);
     // the test holds the shard's lock as a fill does
     let held = index.shards.write(shard);
@@ -126,3 +131,51 @@ fn a_shard_coming_back_holds_up_no_reader() {
     drop(held);
     assert_eq!(answer.join().expect("reader"), None);
 }
+
+// an index opened with no keys on disk holds a page a table and its clocks, under a quarter of its share on any page size
+#[test]
+fn an_index_with_no_keys_on_disk_holds_its_floor() {
+    let empty = SpotIndex::new(ByteCount(16 * 1024 * 1024), 0).expect("spot index");
+    let full = whole(ByteCount(16 * 1024 * 1024));
+    assert!(empty.heap_bytes().0 * 4 < full.heap_bytes().0, "the floor held {:?} of a whole {:?}", empty.heap_bytes(), full.heap_bytes());
+    assert_eq!(empty.doublings.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+// a seal's inserts double a table past its load before a key can push another out, under the share, and few keys go missing
+#[test]
+fn seals_double_tables_and_keep_their_keys() {
+    let index = SpotIndex::new(ByteCount(16 * 1024 * 1024), 0).expect("spot index");
+    let floor = index.heap_bytes();
+    for number in 0..GROWN_KEYS {
+        index.insert_newer(hash_of(number), &location(number));
+    }
+    assert!(index.doublings.load(std::sync::atomic::Ordering::Relaxed) > 0, "no table doubled");
+    assert!(index.heap_bytes() > floor && index.heap_bytes() <= ByteCount(16 * 1024 * 1024));
+    let lost = (0..GROWN_KEYS).filter(|number| index.lookup(hash_of(*number)) != Some(location(*number))).count() as u64;
+    // an index brought in whole beside it, fed the same keys, for the loss its four-slot buckets have at its share
+    let full = whole(ByteCount(16 * 1024 * 1024));
+    for number in 0..GROWN_KEYS {
+        full.insert_newer(hash_of(number), &location(number));
+    }
+    let whole_lost = (0..GROWN_KEYS).filter(|number| full.lookup(hash_of(*number)) != Some(location(*number))).count() as u64;
+    println!("{lost} of {GROWN_KEYS} keys pushed out of a full bucket with {:?} held, {whole_lost} with {:?} whole", index.heap_bytes(), full.heap_bytes());
+    assert!(lost * 100 < GROWN_KEYS, "{lost} of {GROWN_KEYS} keys went missing");
+}
+
+// tables reads filled past their load double on the job, and every key a table held before its doubling is found after it
+#[test]
+fn the_job_doubles_tables_reads_filled() {
+    let index = SpotIndex::new(ByteCount(16 * 1024 * 1024), 0).expect("spot index");
+    for number in 0..GROWN_KEYS {
+        index.insert_from_read(hash_of(number), &location(number), || true);
+    }
+    assert_eq!(index.doublings.load(std::sync::atomic::Ordering::Relaxed), 0, "a read grew a table");
+    let held: Vec<u64> = (0..GROWN_KEYS).filter(|number| index.lookup(hash_of(*number)).is_some()).collect();
+    while index.double_full_tables() {}
+    assert!(index.doublings.load(std::sync::atomic::Ordering::Relaxed) > 0, "the job doubled nothing");
+    let lost = held.iter().filter(|number| index.lookup(hash_of(**number)) != Some(location(**number))).count();
+    assert_eq!(lost, 0, "{lost} of {} keys went missing across the doublings", held.len());
+}
+
+// keys enough to double the floor's tables several times, under the share's ceiling
+const GROWN_KEYS: u64 = 100_000;

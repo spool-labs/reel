@@ -5,6 +5,7 @@ use std::sync::{RwLock, RwLockReadGuard};
 
 use reel_core::units::ByteCount;
 
+use crate::engine::caller_activity::CallerCounts;
 use crate::pool::touched_filled;
 use crate::pool_room::{give_back_buffer, take_back_buffer, whole_pages};
 use crate::guard::Shards;
@@ -63,6 +64,12 @@ pub struct BlockCache {
     buckets: usize,
     /// The shards blocks spread over: all of them, or fewer once a rebalance lowered the cache's ceiling by whole shards
     live_shards: AtomicUsize,
+    /// Blocks a read found
+    pub hits: CallerCounts,
+    /// Blocks a read missed
+    pub misses: CallerCounts,
+    /// Each shard's inserts that pushed out a block read since the clock last swept its bucket, so a larger shard would have kept it
+    pub hot_evictions: Vec<AtomicU64>,
 }
 
 impl BlockCache {
@@ -99,6 +106,9 @@ impl BlockCache {
             slot_bytes,
             buckets,
             live_shards: AtomicUsize::new(shard_count),
+            hits: CallerCounts::default(),
+            misses: CallerCounts::default(),
+            hot_evictions: (0..shard_count).map(|_shard| AtomicU64::new(0)).collect(),
         }
     }
 
@@ -154,20 +164,24 @@ impl BlockCache {
     pub fn with<Answer>(&self, key: BlockKey, visit: impl FnOnce(&[u8]) -> Answer) -> Option<Answer> {
         let (shard, first) = self.place_of(key);
         if !self.present[shard].load(Ordering::Acquire) {
+            self.misses.note();
             return None;
         }
         let guard = self.shards.read(shard);
         if !guard.is_present {
+            self.misses.note();
             return None;
         }
         for slot in first..first + CACHE_WAYS {
             if guard.keys[slot] == key {
                 self.touched[shard][slot].store(1, Ordering::Relaxed);
+                self.hits.note();
                 let start = slot * self.slot_bytes;
                 let end = start + guard.lengths[slot] as usize;
                 return Some(visit(&guard.bytes[start..end]));
             }
         }
+        self.misses.note();
         None
     }
 
@@ -196,12 +210,16 @@ impl BlockCache {
         let mut blocks: [Option<&[u8]>; MOST_MANY_BLOCKS] = [None; MOST_MANY_BLOCKS];
         for ((key, &(shard, first)), block) in keys.iter().zip(&places).zip(&mut blocks).take(count) {
             let Some(guard) = wanted.iter().position(|held| *held == shard).and_then(|at| guards[at].as_ref()).filter(|guard| guard.is_present) else {
+                self.misses.note();
                 continue;
             };
             if let Some(slot) = (first..first + CACHE_WAYS).find(|slot| guard.keys[*slot] == *key) {
                 self.touched[shard][slot].store(1, Ordering::Relaxed);
+                self.hits.note();
                 let start = slot * self.slot_bytes;
                 *block = Some(&guard.bytes[start..start + guard.lengths[slot] as usize]);
+            } else {
+                self.misses.note();
             }
         }
         visit(&blocks[..count])
@@ -312,6 +330,7 @@ impl BlockCache {
         for slot in first..first + CACHE_WAYS {
             self.touched[shard][slot].store(0, Ordering::Relaxed);
         }
+        self.hot_evictions[shard].fetch_add(1, Ordering::Relaxed);
         first
     }
 }

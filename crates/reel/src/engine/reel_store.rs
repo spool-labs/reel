@@ -1557,6 +1557,7 @@ pub fn build_state<Backend: Io>(inputs: OpenInputs<'_, Backend>) -> Result<Engin
     let OpenInputs { io, config, sizing, disks, superblock, mut locks, scan, summaries } = inputs;
     // the write index holds what a segment of the store's mean record needs, and the record cache takes the rest
     let mean = mean_record(&summaries);
+    let spot_keys = spot_keys_on_disk(config, &summaries);
     let cache_mean = cacheable_mean(&summaries);
     let sizing = sizing.for_mean_record(mean, config.volumes.len() as u64);
     // a store whose every volume set its segment size holds no more rows than those segments can, a segment's bytes over the
@@ -1721,7 +1722,7 @@ pub fn build_state<Backend: Io>(inputs: OpenInputs<'_, Backend>) -> Result<Engin
         volumes,
         places,
         index,
-        spot: SpotIndex::new(sizing.spot_share),
+        spot: SpotIndex::new(sizing.spot_share, spot_keys)?,
         filter_cache: BlockCache::new(ByteCount(split.filter_cache), FILTER_SLOT_BYTES),
         filter_arena: FilterArena::new(arena_ceiling, arena_floor, planned.iter().map(|table| table.segments_per_shard * TABLE_SHARDS).sum())?.planned(arena_share),
         row_cache: BlockCache::new(row_share, ROW_BLOCK_BYTES),
@@ -2299,6 +2300,29 @@ pub fn is_spinning<Backend: Io>(io: &Backend, volume: &VolumeConfig) -> bool {
         DeviceClass::Solid => false,
         DeviceClass::Detect => volume.roots.first().and_then(|root| io.is_rotational(root)).unwrap_or(false),
     }
+}
+
+/// Count the rows on disk in the columns whose gets read through the spot cache: those with no sorted index and no complete table
+pub fn spot_keys_on_disk(config: &StoreConfig, summaries: &[SummaryFound]) -> u64 {
+    let mut uses_spot = [false; MAX_COLUMNS];
+    for column in config.columns.iter().filter(|column| !column.is_sorted() && column.complete_rows().is_none()) {
+        uses_spot[column.id.0 as usize] = true;
+    }
+    let mut keys = 0;
+    for summary in summaries {
+        for row in summary.rows.rows() {
+            let mut cursor = row.cursor();
+            for _column in 0..row.column_count {
+                let Some(column) = cursor.column() else {
+                    break;
+                };
+                if uses_spot[column.column.0 as usize] {
+                    keys += column.row_count.0;
+                }
+            }
+        }
+    }
+    keys
 }
 
 /// Read the mean record the summaries hold, key and header included, or nothing for a store with no rows on disk

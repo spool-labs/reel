@@ -5072,12 +5072,16 @@ fn plain_gets_stay_newest_across_successive_spot_shrinks() {
         let mut random = SeededRandom::new(Seed(seed));
         let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let mut value = Vec::new();
-        let shard_bytes = store.memory_report().cache_present[0].0 / 16;
-        let mut live = 16;
+        // the spot index splits each shard into tables, which the shrink gives back whole, so a shard's bytes are its tables'
+        let spot = &store.state.spot;
+        let tables = spot.tables_per_shard();
+        let live_shards = || (spot.shard_count() - spot.absent_shards()) / tables;
+        let mut live = live_shards();
+        assert_eq!(live, 16);
         for (round, next) in [16, 8, 3, 2].into_iter().enumerate() {
             if next < live {
-                reel::engine::rebalance::shrink_cache(&store.state, 0, (live - next) * shard_bytes);
-                live = store.memory_report().cache_present[0].0 / shard_bytes;
+                reel::engine::rebalance::shrink_cache(&store.state, 0, ((live - next) * tables * spot.shard_bytes()) as u64);
+                live = live_shards();
             }
             // the shrink to 3 overwrites half the keys, so the segment before it keeps live rows and stays, and the last shrink is read
             // only, so no seal at it refreshes the slot a key's shard moves back to
@@ -5914,4 +5918,95 @@ fn a_pool_step_comes_before_an_arena_grow() {
     assert!(room.committed() > committed, "the pool's step waited behind the arena's grow");
     assert_eq!(arena.ready_bytes(), ready, "the arena grew into the pool's room");
     assert!(arena.is_short(), "the left-out segment stopped asking");
+}
+
+// probe: the index driven past the cap while the spot tables hold their first pages, so a rebalance lowers the spot ceiling, then
+// plain rows through seals. The spot index stays at or under the ceiling the rebalance left it
+#[test]
+fn spot_tables_stay_under_a_ceiling_a_rebalance_lowered() {
+    const PLAIN: ColumnId = ColumnId(2);
+    const PLAIN_ROWS: u64 = 150_000;
+    let io = SimulatedIo::new(Seed(57));
+    let mut config = config(RowCount(0));
+    reel::engine::engine_sizing::EXACT_INDEX_ROWS.with(|exact| exact.set(false));
+    config.columns[0].least_rows = None;
+    let mut plain = ColumnConfig::new(PLAIN, "plain", KeyShape::Variable { most: 64 });
+    plain.index = ColumnIndex::Plain;
+    config.columns.push(plain);
+    reel::engine::engine_sizing::TEST_INDEX_HEADROOM.with(|headroom| headroom.set(Some(SMALL_HEADROOM)));
+    let first = ReelStore::open(io.clone(), &config).expect("open");
+    for number in 0..KEYS / 4 {
+        first.put(COLUMN, &key(number), b"first").expect("put");
+    }
+    seal_all(&first, &io);
+    first.close().expect("close");
+    drop(first);
+    let store = ReelStore::open(io.clone(), &config).expect("open");
+    reel::engine::engine_sizing::TEST_INDEX_HEADROOM.with(|headroom| headroom.set(None));
+    let job = reel::engine::reserve_job::ReserveJob::new(Arc::clone(&store.state));
+    let spot = &store.state.spot;
+    let opened = store.memory_report();
+    eprintln!("open: spot holds {} KiB in {} tables, spot ceiling {} KiB, share {} KiB", spot.heap_bytes().0 >> 10, spot.shard_count(), opened.cache_ceilings[0].0 >> 10, store.state.sizing.spot_share.0 >> 10);
+    let capacity = sorted_reading(&store).capacity.0;
+    for number in 0..capacity * 6 {
+        store.put(COLUMN, &key(number), b"sorted-value").expect("put");
+        if number % 4_096 == 4_095 {
+            seal_all(&store, &io);
+            job.grow_pools();
+        }
+    }
+    let lowered = store.memory_report();
+    assert!(lowered.rebalances > 0, "no rebalance ran: {lowered:?}");
+    let live = spot.shard_count().min(store.state.cache_ceilings[0].load(Ordering::Acquire));
+    eprintln!("rebalanced: {} rebalances, spot ceiling {} KiB, spot holds {} KiB, {} of {} tables live", lowered.rebalances, lowered.cache_ceilings[0].0 >> 10, spot.heap_bytes().0 >> 10, live, spot.shard_count());
+    let plain_key = |number: u64| format!("plain-{number:010}").into_bytes();
+    let mut most = (0, 0);
+    for number in 0..PLAIN_ROWS {
+        store.put(PLAIN, &plain_key(number), &[(number % 251) as u8; 200]).expect("put");
+        if number % 4_096 == 4_095 {
+            seal_all(&store, &io);
+            job.grow_pools();
+            let memory = store.memory_report();
+            if spot.heap_bytes().0 > most.0 {
+                most = (spot.heap_bytes().0, memory.cache_ceilings[0].0);
+            }
+        }
+    }
+    let memory = store.memory_report();
+    eprintln!("plain rows in: spot holds {} KiB at most against a ceiling of {} KiB, {} doublings, held {} KiB of target {} KiB", most.0 >> 10, most.1 >> 10, spot.doublings.load(Ordering::Relaxed), memory.memory_held.0 >> 10, memory.memory_target.0 >> 10);
+    // the clock bits come on top of the slots a ceiling counts, a part in two hundred
+    assert!(most.0 <= most.1 + most.1 / 100, "the spot index grew to {} KiB past the {} KiB ceiling a rebalance left it", most.0 >> 10, most.1 >> 10);
+    store.close().expect("close");
+}
+
+// the spot tables double as a seal's handover gives them keys, and the store's held count rises by what they brought in
+#[test]
+fn held_counts_the_spot_tables_as_they_double() {
+    const PLAIN: ColumnId = ColumnId(2);
+    let io = SimulatedIo::new(Seed(58));
+    let mut config = config(RowCount(0));
+    reel::engine::engine_sizing::EXACT_INDEX_ROWS.with(|exact| exact.set(false));
+    config.columns[0].least_rows = None;
+    let mut plain = ColumnConfig::new(PLAIN, "plain", KeyShape::Variable { most: 64 });
+    plain.index = ColumnIndex::Plain;
+    config.columns.push(plain);
+    let store = ReelStore::open(io.clone(), &config).expect("open");
+    let spot = &store.state.spot;
+    let (held_first, spot_first) = (store.state.held_bytes(), spot.heap_bytes().0);
+    // the call a seal makes for each plain key it hands over, with no row written
+    for number in 0..400_000_u64 {
+        let location = reel::index::spot_index::SpotLocation {
+            segment: SegmentNumber(1),
+            offset: reel_core::units::FileOffset(number * 64),
+            length: ByteCount(64),
+            place: reel_core::units::WritePlace(number + 1),
+        };
+        spot.insert_newer(reel::index::key_hash::hash_key(PLAIN, &number.to_le_bytes()), &location);
+    }
+    let (held_after, spot_after) = (store.state.held_bytes(), spot.heap_bytes().0);
+    let memory = store.memory_report();
+    eprintln!("held: spot {} to {} KiB over {} doublings, held {} to {} KiB, the report's held {} KiB and heap total {} KiB", spot_first >> 10, spot_after >> 10, spot.doublings.load(Ordering::Relaxed), held_first >> 10, held_after >> 10, memory.memory_held.0 >> 10, memory.heap_total().0 >> 10);
+    assert!(spot_after > spot_first + (1 << 20), "the spot tables grew by under a MiB");
+    assert!(held_after.saturating_sub(held_first) >= spot_after - spot_first, "the spot tables brought in {} KiB and held rose by {} KiB", (spot_after - spot_first) >> 10, held_after.saturating_sub(held_first) >> 10);
+    store.close().expect("close");
 }

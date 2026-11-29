@@ -575,6 +575,51 @@ fn wide_records_grow_the_record_cache() {
     store.close().expect("close");
 }
 
+// the report counts the spot index's hits and misses: a seal gives its keys their spot slots, so their gets hit, and a key never
+// written misses
+#[test]
+fn cache_lookup_counts_show() {
+    let io = SimulatedIo::new(Seed(44));
+    let store = open(&io);
+    store.put(COLUMN, b"spotted", b"value").expect("put");
+    store.put(COLUMN, b"spotted-too", b"value").expect("put");
+    seal(&store, &io);
+    let mut before = MaintenanceReport::new();
+    store.maintenance_report(&mut before);
+    let mut found = Vec::new();
+    for _read in 0..2 {
+        assert!(store.get(COLUMN, b"spotted", &mut found).expect("get"));
+    }
+    assert!(store.get(COLUMN, b"spotted-too", &mut found).expect("get"));
+    assert!(!store.get(COLUMN, b"spotted-never", &mut found).expect("get"));
+    let mut after = MaintenanceReport::new();
+    store.maintenance_report(&mut after);
+    assert_eq!((after.spot_hits - before.spot_hits, after.spot_misses - before.spot_misses), (3, 1));
+    store.close().expect("close");
+}
+
+// a spot slot that points at another key's record fails its check, the get answers from the footers, and the report counts it
+#[test]
+fn spot_failed_checks_show() {
+    use reel::index::key_hash::hash_key;
+    let io = SimulatedIo::new(Seed(45));
+    let store = open(&io);
+    store.put(COLUMN, b"left", b"left value").expect("put");
+    store.put(COLUMN, b"right", b"right value").expect("put");
+    seal(&store, &io);
+    let right = store.state.spot.lookup(hash_key(COLUMN, b"right")).expect("the seal gave the key its slot");
+    store.state.spot.insert(hash_key(COLUMN, b"left"), &right);
+    let mut before = MaintenanceReport::new();
+    store.maintenance_report(&mut before);
+    let mut found = Vec::new();
+    assert!(store.get(COLUMN, b"left", &mut found).expect("get"));
+    assert_eq!(found, b"left value");
+    let mut after = MaintenanceReport::new();
+    store.maintenance_report(&mut after);
+    assert_eq!(after.spot_failed_checks - before.spot_failed_checks, 1);
+    store.close().expect("close");
+}
+
 // the report counts the record cache's misses, the admit on a record's second miss, the hit after it and the values it holds
 #[test]
 fn record_cache_counts_show() {

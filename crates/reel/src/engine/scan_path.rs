@@ -14,7 +14,7 @@ use reel_core::units::{ByteCount, FileOffset, RowCount, WritePlace};
 use crate::engine::engine_state::{EngineState, SlotPin};
 use crate::engine::open_segment::MOST_WINDOW_RECORD_BYTES;
 use crate::engine::read_path::{HeldPin, KeyRead, Located, MOST_READ_TRIES, RecordWant, SealedRow, newest_located, newest_of};
-use crate::engine::scan_state::{MOVE_CAUSES, MOVED_BY_FREE, MOVED_BY_INDEX, MOVED_BY_RECORD, MOVED_BY_SEAL, 
+use crate::engine::scan_state::{MOVE_CAUSES, MOVED_BY_FREE, MOVED_BY_INDEX, MOVED_BY_RECORD, MOVED_BY_SEAL,
     BatchEntry, BatchRow, BlockTake, JOIN_GAP, MOST_BATCH_RECORD, MOST_BATCH_RUNS, MOST_WINDOW_RECORD, NO_GENERATION, NO_CHANGES, ScanBatch, batch_room,
     SCAN_CACHE_PARTS, SEAT_BATCH, ScanRange, ScanState, ScanWindows, SegmentSource, ShardHead,
     FIRST_UNTOLD_KEYS, KeyFrom, SCAN_BATCH_KEYS, held_in, index_of_word, key_in, seek_together, under_prefix,

@@ -231,6 +231,14 @@ impl<Backend: Io> EngineState<Backend> {
         }
         let caches = [Some(&self.row_cache), Some(&self.filter_cache), self.complete_cache.as_ref()];
         report.cache_inserts_skipped = caches.into_iter().flatten().map(BlockCache::skipped_inserts).sum();
+        report.block_hits = caches.map(|cache| cache.map_or(0, |cache| cache.hits.total()));
+        report.block_misses = caches.map(|cache| cache.map_or(0, |cache| cache.misses.total()));
+        report.block_hot_evictions = caches.map(|cache| cache.map_or(0, |cache| cache.hot_evictions.iter().map(|count| count.load(Ordering::Relaxed)).sum()));
+        report.spot_hits = self.spot.hits.total();
+        report.spot_misses = self.spot.misses.total();
+        report.spot_hot_evictions = self.spot.hot_evictions.iter().map(|count| count.load(Ordering::Relaxed)).sum();
+        report.spot_failed_checks = self.spot.failed_checks.total();
+        report.spot_doublings = self.spot.doublings.load(Ordering::Relaxed);
         report.sorted_answers = self.sorted_answers.load(Ordering::Relaxed);
         report.sorted_footer_asks = self.sorted_footer_asks.load(Ordering::Relaxed);
         report.sorted_scan_keys = self.sorted_scan_keys.load(Ordering::Relaxed);

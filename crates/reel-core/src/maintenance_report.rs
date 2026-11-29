@@ -40,6 +40,9 @@ impl WriteSource {
     }
 }
 
+/// The block caches the report counts: rows, filters and complete blocks
+pub const BLOCK_CACHES: usize = 3;
+
 /// What a writer paused for
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PauseCause {
@@ -629,6 +632,22 @@ pub struct MaintenanceReport {
     pub record_cache_admits: u64,
     /// Values it holds now
     pub record_cache_values: u64,
+    /// Gets the spot index answered with a location
+    pub spot_hits: u64,
+    /// Gets it had no location for
+    pub spot_misses: u64,
+    /// Inserts that pushed out a location read since its bucket's last sweep, so a larger index would have kept it
+    pub spot_hot_evictions: u64,
+    /// Spot hits whose record failed its check: another key whose tag matched, or a record that moved
+    pub spot_failed_checks: u64,
+    /// Spot tables doubled as seals and reads filled them
+    pub spot_doublings: u64,
+    /// Blocks the row, filter and complete caches answered, in that order
+    pub block_hits: [u64; BLOCK_CACHES],
+    /// Blocks they missed
+    pub block_misses: [u64; BLOCK_CACHES],
+    /// Inserts that pushed out a block read since its bucket's last sweep
+    pub block_hot_evictions: [u64; BLOCK_CACHES],
     /// Waits large puts took for the compress shares to come back after a quiet spell
     pub share_waits: u64,
     /// Times a job took its own buffers back after a quiet spell
@@ -798,6 +817,14 @@ impl MaintenanceReport {
             job_buffer_takes: 0,
             pool_self_brought: 0,
             record_cache_admits: 0,
+            spot_hits: 0,
+            spot_misses: 0,
+            spot_hot_evictions: 0,
+            spot_failed_checks: 0,
+            spot_doublings: 0,
+            block_hits: [0; BLOCK_CACHES],
+            block_misses: [0; BLOCK_CACHES],
+            block_hot_evictions: [0; BLOCK_CACHES],
             record_cache_values: 0,
             cursor_lookups: [0; 4],
             merge_lookups: [0; 6],

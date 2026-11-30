@@ -348,6 +348,10 @@ impl RowQueue {
 
     /// Start a new segment in the same buffer
     pub fn reset(&mut self, rows_end: FileOffset, synced_through: FileOffset) {
+        #[cfg(feature = "test-hooks")]
+        if self.is_writing {
+            RESETS_UNDER_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.filling.clear();
         self.rows_end = rows_end;
         self.synced_through = synced_through;
@@ -424,3 +428,7 @@ pub fn parse_segment(path: &Path, suffix: &str) -> Option<SegmentNumber> {
     }
     Some(SegmentNumber(u64::from_str_radix(digits, 16).ok()?))
 }
+
+/// Slots a new segment reset while a sender still held the writing turn, which a test reads
+#[cfg(feature = "test-hooks")]
+pub static RESETS_UNDER_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

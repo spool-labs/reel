@@ -629,7 +629,8 @@ const SLOT_WAKE_TRIES: usize = 20;
 
 // sixteen writers of batches on one open segment, while a thread holds the slot's writing turn in spells as a slow send on a busy box
 // does, so the rows group fills. Each writer takes the group's room before its bytes, so one that finds the group full gives no
-// claim up, and none stands as a gap behind another's
+// claim up, and none stands as a gap behind another's. The holder pins the segment as a sender does, so no seal frees the slot
+// under its turn, and a writer's error fails the test with its text
 #[test]
 fn writers_behind_a_held_turn_give_no_claim_up() {
     let root = scratch_root().join("held-turn");
@@ -639,17 +640,21 @@ fn writers_behind_a_held_turn_give_no_claim_up() {
     let store = ReelStore::open(PlainIo::for_tests(), &config).expect("open");
     store.put(META, b"first", b"value").expect("put");
     let is_done = AtomicBool::new(false);
+    let resets_before = reel::engine::open_segment::RESETS_UNDER_TURN.load(Ordering::Acquire);
     thread::scope(|scope| {
         let holder = scope.spawn(|| {
             let state = &store.state;
             while !is_done.load(Ordering::Acquire) {
                 let slot = reel::guard::hold(&state.volumes[0].claims).open.first().map(|segment| segment.slot);
                 if let Some(slot) = slot
-                    && state.try_writing_turn(slot)
+                    && let Some((pin, _rows)) = state.pin_rows(slot)
                 {
-                    let turn = reel::engine::write_path::WritingTurn { state: &**state, index: slot.0 as usize };
-                    thread::sleep(TURN_SPELL);
-                    drop(turn);
+                    if state.try_writing_turn(slot) {
+                        let turn = reel::engine::write_path::WritingTurn { state: &**state, index: slot.0 as usize };
+                        thread::sleep(TURN_SPELL);
+                        drop(turn);
+                    }
+                    drop(pin);
                 }
                 thread::sleep(TURN_GAP);
             }
@@ -664,17 +669,22 @@ fn writers_behind_a_held_turn_give_no_claim_up() {
                         for number in 0..FULL_GROUP_BATCH {
                             batch.put(META, format!("w{writer:02}-{round:05}-{number:04}").as_bytes(), &[7; 100]);
                         }
-                        store.write_batch(&batch).expect("batch");
+                        store.write_batch(&batch)?;
                     }
+                    Ok::<(), reel_core::store_error::StoreError>(())
                 })
             })
             .collect();
-        for writer in writers {
-            writer.join().expect("writer");
-        }
+        // the holder stops before any writer's outcome is judged, so an error fails the test with its text
+        let outcomes: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
         is_done.store(true, Ordering::Release);
         holder.join().expect("holder");
+        for outcome in outcomes {
+            outcome.expect("a writer panicked").expect("a writer's batch failed");
+        }
     });
+    let resets = reel::engine::open_segment::RESETS_UNDER_TURN.load(Ordering::Acquire) - resets_before;
+    assert_eq!(resets, 0, "a new segment reset its slot {resets} times under a held turn");
     let volume = &store.state.volumes[0];
     let unlanded = volume.unlanded_bytes.load(Ordering::Acquire);
     let given_up = volume.claims_unlanded.load(Ordering::Acquire);

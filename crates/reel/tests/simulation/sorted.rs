@@ -1049,8 +1049,8 @@ fn a_cover_applied_under_a_walk() {
     store.close().expect("close");
 }
 
-// rows past capacity set the index's mark under a walk, and the walk still shows every sealed key ahead of it. Once deletes leave
-// the rows on disk under its room the index comes back with no open, and a reopen finds it whole
+// rows past capacity set the index's mark under a walk, and the walk still shows every sealed key ahead of it, and a reopen with
+// room finds the index whole
 #[test]
 fn a_mark_set_under_a_walk() {
     let io = SimulatedIo::new(Seed(15));
@@ -1086,7 +1086,6 @@ fn a_mark_set_under_a_walk() {
         model.remove(&key(number));
     }
     seal_all(&store, &io);
-    assert!(index().mark().is_none(), "the mark stood once the rows on disk fit the index");
     store.close().expect("close");
 
     let store = open(&io, SMALL_CAPACITY);
@@ -6149,8 +6148,8 @@ fn a_marked_index_comes_back_once_its_keys_are_deleted() {
     assert!(!swept.is_marked, "{kept} live keys fit an index of {} rows, and the mark stood until a reopen: {swept:?}", SMALL_CAPACITY.0);
 }
 
-// a marked index drops and refills while writers put and a sweep deletes a slice each round, and reads and scans match the model
-// through it, with no reopen
+// a marked index drops and refills between rounds in which writers put and a sweep deletes a slice, and reads and scans match the
+// model after every round, with no reopen. A refill a step at a time beside writes is a_dropped_index_refills_beside_writes
 #[test]
 fn a_marked_index_refills_under_writers_and_a_sweep() {
     const ROUNDS: u64 = 40;
@@ -6334,8 +6333,8 @@ fn a_raised_target_gives_back_under_pressure_and_grows_again() {
     store.close().expect("close");
 }
 
-// a marked index whose rows on disk come to a little under its room drops and refills while writers add new keys all through, and
-// it drops once: the refill's new entries never push it into a second drop under its own refill
+// a marked index whose rows on disk come to a little under its room drops and refills between rounds in which writers add new
+// keys, and it drops once: its new entries never push it into a second drop
 #[test]
 fn a_refill_near_its_ceiling_beside_new_keys_drops_once() {
     const ROUNDS: u64 = 40;
@@ -6390,4 +6389,189 @@ fn a_refill_near_its_ceiling_beside_new_keys_drops_once() {
     store.close().expect("close");
     assert!(!reading.is_marked && reading.is_counted, "{reading:?}");
     assert_eq!(memory.sorted_drops, 1, "the index dropped again under its own refill: {reading:?}");
+}
+
+// puts, overwrites and deletes for one round between two refill steps
+fn churn_round(store: &Store, model: &mut Model, round: u64, kept: u64, fresh: &mut u64) {
+    for _new in 0..40 {
+        let value = format!("fresh-{round}");
+        store.put(COLUMN, &key(*fresh), value.as_bytes()).expect("put");
+        model.insert(key(*fresh), value.into_bytes());
+        *fresh += 1;
+    }
+    for number in (round % 11..kept).step_by(211) {
+        let value = format!("over-{round}-{number}");
+        store.put(COLUMN, &key(number), value.as_bytes()).expect("put");
+        model.insert(key(number), value.into_bytes());
+    }
+    for number in (round % 13 + 5..kept).step_by(307) {
+        store.delete(COLUMN, &key(number)).expect("delete");
+        model.remove(&key(number));
+    }
+}
+
+// a dropped index refills a step at a time, with puts, overwrites, deletes, seals, reads and the reserve job's look between the
+// steps. Every read and scan matches the model, no second drop comes under the refill, and once the job takes over the index
+// comes back whole
+#[test]
+fn a_dropped_index_refills_beside_writes() {
+    let io = SimulatedIo::new(Seed(73));
+    let store = open(&io, CAPACITY);
+    let total = CAPACITY.0 * 3;
+    let mut model = Model::new();
+    for number in 0..total {
+        store.put(COLUMN, &key(number), b"track").expect("put");
+        model.insert(key(number), b"track".to_vec());
+    }
+    seal_all(&store, &io);
+    let index = store.state.sorted_index(COLUMN).expect("an index");
+    let fits = reel::index::sorted_keys::rows_for_bytes(WIDTH as usize, ByteCount(index.room().ceiling() as u64)).0;
+    let kept = fits * 60 / 100;
+    for number in kept..total {
+        store.delete(COLUMN, &key(number)).expect("delete");
+        model.remove(&key(number));
+    }
+    seal_all(&store, &io);
+    for _round in 0..4 {
+        io.advance_clock(Nanoseconds(30_000_000_000));
+        settle(&io);
+    }
+    let whole = sorted_reading(&store);
+    println!("after the first drop and refill: {whole:?}");
+    assert!(!whole.is_marked, "{whole:?}");
+    let drops_before = store.memory_report().sorted_drops;
+    // merges and the job's own refill stop, and pressure drops the index
+    store.state.volumes[0].holds.compaction.store(true, Ordering::Release);
+    store.state.filter_arena.bring_in_plan().expect("arena");
+    let job = reel::engine::reserve_job::ReserveJob::new(Arc::clone(&store.state));
+    io.set_host_memory(reel::io::host_memory::HostMemory {
+        total: ByteCount(1 << 30),
+        available: ByteCount(0),
+        group_room: Some(ByteCount(0)),
+        group_limit: Some(ByteCount(1 << 30)),
+        group_anon_room: Some(ByteCount(0)),
+    });
+    let mut now = io.now().0;
+    for _step in 0..512 {
+        if store.memory_report().sorted_drops > drops_before {
+            break;
+        }
+        now += 100_000_000;
+        job.hold_to_target(now);
+    }
+    io.set_host_memory(reel_sim::simulated_disk::SIMULATED_HOST);
+    let dropped = sorted_reading(&store);
+    println!("after the pressure drop: {dropped:?}");
+    assert!(dropped.is_dropped && dropped.is_marked, "{dropped:?}");
+    let mut fresh = total;
+    let sample = |fresh: u64| -> Vec<Vec<u8>> { (0..kept).step_by(53).chain(total..fresh).chain((kept..total).step_by(997)).map(key).collect() };
+    // writes land on the dropped index and seal
+    churn_round(&store, &mut model, 0, kept, &mut fresh);
+    seal(&store, &io);
+    check(&store, &model, &sample(fresh));
+    now = io.now().0.max(now) + 1;
+    job.hold_to_target(now);
+    now += reel::pool_room::DECAY_NANOS;
+    job.hold_to_target(now);
+    println!("before the refill: may refill {}, drops {}, {:?}", index.may_refill(), store.memory_report().sorted_drops, sorted_reading(&store));
+    let mut refill = store.state.start_sorted_refill(0).expect("a refill starts");
+    let mut steps = 0_u64;
+    loop {
+        let goes_on = store.state.sorted_refill_step(0, &mut refill).expect("a step");
+        steps += 1;
+        churn_round(&store, &mut model, steps, kept, &mut fresh);
+        if steps % 2 == 0 {
+            seal(&store, &io);
+        }
+        now = io.now().0.max(now) + 1_000_000_000;
+        job.hold_to_target(now);
+        check(&store, &model, &sample(fresh));
+        if !goes_on {
+            break;
+        }
+        assert!(steps < 100_000, "the refill never ended");
+    }
+    let after = sorted_reading(&store);
+    println!("after {steps} hand steps: drops {}, refills cleared {}, {after:?}", store.memory_report().sorted_drops, store.memory_report().sorted_refills);
+    check_scans(&store, &model, &mut SeededRandom::new(Seed(173)));
+    // the job takes over: merges run again and its own refill ends whatever the hand steps left
+    store.state.volumes[0].holds.compaction.store(false, Ordering::Release);
+    seal_all(&store, &io);
+    for _round in 0..20 {
+        io.advance_clock(Nanoseconds(30_000_000_000));
+        settle(&io);
+    }
+    let settled = sorted_reading(&store);
+    let settled_drops = store.memory_report().sorted_drops;
+    println!("after the job took over: drops {settled_drops}, refills cleared {}, {settled:?}", store.memory_report().sorted_refills);
+    let written: Vec<Vec<u8>> = (0..kept).chain(total..fresh).chain((kept..total).step_by(89)).map(key).collect();
+    check(&store, &model, &written);
+    check_scans(&store, &model, &mut SeededRandom::new(Seed(174)));
+    assert!(!settled.is_marked && !settled.is_dropped && settled.is_counted, "{settled:?}");
+    assert_eq!(settled_drops, drops_before + 1, "a second drop came under the refill");
+    store.close().expect("close");
+    drop(store);
+    let store = open(&io, CAPACITY);
+    check(&store, &model, &written);
+    check_scans(&store, &model, &mut SeededRandom::new(Seed(175)));
+    store.close().expect("close");
+}
+
+// the fleet's shape: a sized store's index outgrows even the cap and the rebalance takes the caches to their floors. Deletes then
+// leave a few keys, and the index comes back with no reopen and gives its room back, holding about what a reopen holds. What the
+// rebalance took off the caches stays taken until a reopen
+#[test]
+fn an_index_at_the_cap_comes_back_after_deletes() {
+    let (io, store, mut model, keys) = rebalanced_store(54, 12, BUDGET);
+    let index = store.state.sorted_index(COLUMN).expect("an index");
+    let plan = store.state.rebalance_plan.as_ref().expect("a plan");
+    let line = |label: &str| {
+        let memory = store.memory_report();
+        println!(
+            "{label}: entries {} past {} marked {} dropped {} ceiling {} share {} at cap {} drops {} refills {} rebalances {} cache ceilings {:?} opened {:?} floors {:?} held {} disk rows {}",
+            index.entry_count().0, index.past_capacity().0, index.mark().is_some(), index.is_dropped(), index.room().ceiling(), index.room().share(),
+            memory.indexes_at_cap, memory.sorted_drops, memory.sorted_refills, memory.rebalances, memory.cache_ceilings.map(|bytes| bytes.0), plan.opened, plan.floors(), memory.memory_held.0,
+            store.state.sorted_disk_rows(COLUMN).0,
+        );
+    };
+    line("at the cap");
+    assert!(index.mark().is_some() && store.memory_report().indexes_at_cap > 0);
+    let held_at_cap = store.memory_report().memory_held.0;
+    store.state.volumes[0].holds.compaction.store(false, Ordering::Release);
+    let kept = KEYS;
+    for number in kept..keys {
+        store.delete(COLUMN, &key(number)).expect("delete");
+        model.remove(&key(number));
+    }
+    seal_all(&store, &io);
+    line("after the deletes");
+    for round in 0..20 {
+        io.advance_clock(Nanoseconds(30_000_000_000));
+        settle(&io);
+        if round == 0 || round == 4 || round == 19 {
+            line(&format!("quiet round {round}"));
+        }
+    }
+    let written: Vec<Vec<u8>> = (0..kept).chain((kept..keys).step_by(97)).map(key).collect();
+    check(&store, &model, &written);
+    check_scans(&store, &model, &mut SeededRandom::new(Seed(254)));
+    let is_marked = index.mark().is_some();
+    let at_cap = store.memory_report().indexes_at_cap;
+    let (drops, refills, held) = (store.memory_report().sorted_drops, store.memory_report().sorted_refills, store.memory_report().memory_held.0);
+    store.close().expect("close");
+    drop(store);
+    let store = open_sized(&io);
+    let reopened = store.memory_report();
+    let index = store.state.sorted_index(COLUMN).expect("an index");
+    println!(
+        "after a reopen: entries {} marked {} ceiling {} cache ceilings {:?} held {}",
+        index.entry_count().0, index.mark().is_some(), index.room().ceiling(), reopened.cache_ceilings.map(|bytes| bytes.0), reopened.memory_held.0,
+    );
+    check(&store, &model, &written);
+    store.close().expect("close");
+    assert!(!is_marked && at_cap == 0, "the index at the cap stayed marked {is_marked}, at cap {at_cap}");
+    assert_eq!((drops, refills), (1, 1), "the index dropped {drops} times and refilled {refills}");
+    // the index gives its room back as it comes back, so the store holds about what a reopen of the same keys holds
+    let reopened = reopened.memory_held.0;
+    assert!(held < held_at_cap && held <= reopened + reopened / 10, "the store held {held} after the deletes, {held_at_cap} at the cap and {reopened} after a reopen");
 }

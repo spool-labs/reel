@@ -239,7 +239,8 @@ pub struct EngineState<Backend: Io> {
     pub scan_batches_presorted: AtomicU64,
     /// Row blocks a merge's install couldn't read to move sorted entries, whose keys ask the footers once the inputs go
     pub sorted_moves_missed: AtomicU64,
-    /// Sorted indexes the reserve job dropped whole under pressure, since open
+    /// Sorted indexes the reserve job dropped whole, since open: under pressure, or a marked index whose entries outgrew its room
+    /// once the rows on disk fit it
     pub sorted_drops: AtomicU64,
     /// Dropped sorted indexes a refill brought back, since open
     pub sorted_refills: AtomicU64,

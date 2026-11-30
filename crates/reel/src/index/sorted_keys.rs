@@ -476,6 +476,14 @@ impl SortedKeys {
         self.disk_rows.store(rows.0, Memory::Release);
     }
 
+    /// Read the rows the column had in sealed segments when the reserve job last looked, if it has
+    pub fn disk_rows(&self) -> Option<RowCount> {
+        match self.disk_rows.load(Memory::Acquire) {
+            NO_DISK_ROWS => None,
+            rows => Some(RowCount(rows)),
+        }
+    }
+
     /// Count the rows a refill needs room for. A marked index keeps its entries and takes in the rows it missed. A dropped index
     /// fills from the rows on disk, as a reopen does, so it asks for those once they are fewer: a row it missed and a later
     /// delete took off the disk needs no entry

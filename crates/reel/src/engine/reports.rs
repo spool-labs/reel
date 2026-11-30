@@ -456,6 +456,7 @@ impl<Backend: Io> EngineState<Backend> {
                 rows_past_capacity: index.map_or(RowCount(0), SortedKeys::past_capacity),
                 is_marked: index.is_some_and(|index| index.mark().is_some()),
                 is_dropped: index.is_some_and(SortedKeys::is_dropped),
+                disk_rows: index.and_then(SortedKeys::disk_rows),
                 refill_waits: index.map_or(0, SortedKeys::refill_waits),
                 refill_skips: index.map_or(0, SortedKeys::refill_skips),
                 is_counted: self.index.is_sorted_counted(ColumnId(id as u8)),

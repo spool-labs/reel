@@ -6,7 +6,6 @@ use std::sync::atomic::Ordering;
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::AtomicBool;
 
-use reel_core::column_id::ColumnId;
 use reel_core::units::{ByteCount, FileOffset, Nanoseconds, RowCount};
 use crate::index::sorted_keys::planned_index_bytes;
 
@@ -453,10 +452,12 @@ impl<Backend: Io> ReserveJob<Backend> {
                     cache.absent_shards() > cache.shard_count() - limit
                 }) || are_pressed_away;
                 state.is_bringing_back.store(is_away, Ordering::Release);
+                // the summaries are walked once a step, and only while an index is marked
+                let mut disk = None;
                 for (id, index) in state.sorted.iter().enumerate().filter_map(|(id, index)| Some((id, index.as_ref()?))).filter(|(_id, index)| index.mark().is_some()) {
                     let plan_of = |rows: RowCount| planned_index_bytes(index.width(), rows).0 as usize;
                     let ask_of = |plan: usize| (refill_ceiling(plan) + index.room().extent()).saturating_sub(index.room().committed());
-                    let disk_rows = state.sorted_disk_rows(ColumnId(id as u8));
+                    let disk_rows = RowCount(disk.get_or_insert_with(|| state.disk_rows_by_column())[id]);
                     index.note_disk_rows(disk_rows);
                     // a marked index its ceiling can't hold never refills as it stands: it keeps every entry, graves included, and
                     // counts every row it missed. A dropped one fills again from the rows sealed since its drop the same way. A reopen
@@ -467,7 +468,6 @@ impl<Backend: Io> ReserveJob<Backend> {
                     if is_stuck && pressed.is_none() && disk_plan <= index.room().ceiling() && ask_of(disk_plan) as u64 <= room {
                         let _freed = state.drop_sorted(index);
                         state.sorted_drops.fetch_add(1, Ordering::Relaxed);
-                        let _given = index.room().release_spare();
                     }
                     let plan = plan_of(index.refill_rows());
                     let ask = ask_of(plan);

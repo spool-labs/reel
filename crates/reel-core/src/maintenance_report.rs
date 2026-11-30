@@ -580,8 +580,11 @@ pub struct SortedReading {
     pub capacity: RowCount,
     pub rows_past_capacity: RowCount,
     pub is_marked: bool,
-    /// The reserve job dropped the index under pressure and no refill has brought it back, so the column reads from the footers
+    /// The reserve job dropped the index and no refill has brought it back, so the column reads from the footers
     pub is_dropped: bool,
+    /// The column's rows in sealed segments when the reserve job last looked at the marked index, dead rows included. A marked
+    /// index drops and refills from these once they fit its room. None until the job looks
+    pub disk_rows: Option<RowCount>,
     /// Ticks a due refill waited for a seal or a merge output in flight
     pub refill_waits: u64,
     /// Segments refills passed because a merge retired them under a step

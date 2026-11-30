@@ -13,6 +13,7 @@ use crate::config::MAX_KEY_BYTES;
 use crate::engine::engine_state::EngineState;
 use crate::engine::read_path::{KeyRead, Located, SealedRow, WalkAsk, corruption};
 use crate::engine::reports::for_each_column;
+use crate::segment::segment_tail::MAX_COLUMNS;
 use crate::index::write_row::WriteRow;
 use crate::engine::recovery::{point_row, whole_columns, widen_row};
 use crate::segment::damage_list::DamagedRange;
@@ -707,16 +708,19 @@ impl<Backend: Io> EngineState<Backend> {
     /// Count the rows a sorted column has in its volume's sealed segments, by the summaries. A fill gives each key one entry, so
     /// this is the most a refill from segment 0 puts in
     pub fn sorted_disk_rows(&self, column: ColumnId) -> RowCount {
-        let Some(info) = self.columns.get(column.0 as usize).copied().flatten() else {
-            return RowCount(0);
-        };
-        let mut rows = 0_u64;
-        for_each_column(&hold(&self.volumes[info.volume.0 as usize].summary), |_segment, facts| {
-            if facts.column == column {
-                rows = rows.saturating_add(facts.row_count.0);
-            }
-        });
-        RowCount(rows)
+        RowCount(self.disk_rows_by_column()[column.0 as usize])
+    }
+
+    /// Count every column's rows in sealed segments, one pass over each volume's summaries
+    pub fn disk_rows_by_column(&self) -> [u64; MAX_COLUMNS] {
+        let mut rows = [0_u64; MAX_COLUMNS];
+        for volume in &self.volumes {
+            for_each_column(&hold(&volume.summary), |_segment, facts| {
+                let slot = &mut rows[facts.column.0 as usize];
+                *slot = slot.saturating_add(facts.row_count.0);
+            });
+        }
+        rows
     }
 
     /// Find a dropped sorted index of a volume the store has room to bring back, and start a refill from the newest segment down

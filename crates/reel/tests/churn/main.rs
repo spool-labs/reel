@@ -173,13 +173,17 @@ fn churn(has_cue: bool) -> JobsRun {
                 check_walk("cue", cue.iter_from(META, HIGH_KEY, Direction::Descending).expect("scan"), Direction::Descending, Some(FIRST_ROUND));
             }
         });
-        for round in 1..=WRITE_ROUNDS {
-            for number in 0..KEPT_KEYS {
-                let key = kept(number);
-                store.put(META, &key, &value_of(&key, round)).expect("put");
+        // a put's error waits until the walks stop, so the test fails with its text
+        let written = (|| -> Result<(), reel_core::store_error::StoreError> {
+            for round in 1..=WRITE_ROUNDS {
+                for number in 0..KEPT_KEYS {
+                    let key = kept(number);
+                    store.put(META, &key, &value_of(&key, round))?;
+                }
+                store.seal_now();
             }
-            store.seal_now();
-        }
+            Ok(())
+        })();
         // the merges hot ingest put off run once the writes stop, still under the walks
         let volume = &store.state.volumes[0];
         for _wait in 0..MOST_REWRITE_WAITS {
@@ -193,6 +197,7 @@ fn churn(has_cue: bool) -> JobsRun {
         for walker in [up, down, at_cue] {
             walker.join().expect("join");
         }
+        written.expect("a put beside the walks failed");
     });
     drop(cue);
 

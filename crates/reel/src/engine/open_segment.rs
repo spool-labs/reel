@@ -429,6 +429,7 @@ pub fn parse_segment(path: &Path, suffix: &str) -> Option<SegmentNumber> {
     Some(SegmentNumber(u64::from_str_radix(digits, 16).ok()?))
 }
 
-/// Slots a new segment reset while a sender still held the writing turn, which a test reads
+/// Counts the slots a new segment reset while a sender still held the writing turn, for a test to read. The count is one for the
+/// whole process, so a test's before and after takes in the stores of the tests running beside it
 #[cfg(feature = "test-hooks")]
 pub static RESETS_UNDER_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

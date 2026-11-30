@@ -111,7 +111,7 @@ pub fn rebalance<Backend: Io>(state: &EngineState<Backend>) -> bool {
     }
     // the open-time rule over every index's keys now, the keys it holds and the rows past its room, as share_indexes shares it,
     // each grant rounded down to whole rows' pages as open rounds it
-    let keys_of = |place: usize| index_at(place).map_or(0, |index| index.refill_rows().0);
+    let keys_of = |place: usize| index_at(place).map_or(0, |index| index.entry_count().0 + index.past_capacity().0);
     let is_store_empty = places.clone().all(|place| keys_of(place) == 0);
     let ask = |place: usize| {
         let (_column, width, least) = plan.columns[place];
@@ -163,7 +163,7 @@ pub fn rebalance<Backend: Io>(state: &EngineState<Backend>) -> bool {
     let at_cap = places
         .filter_map(index_at)
         .filter(|index| index.mark().is_some())
-        .filter(|index| planned_index_bytes(index.width(), index.refill_rows()).0 as usize > index.room().ceiling())
+        .filter(|index| planned_index_bytes(index.width(), RowCount(index.entry_count().0 + index.past_capacity().0)).0 as usize > index.room().ceiling())
         .count();
     state.indexes_at_cap.store(at_cap as u64, Ordering::Relaxed);
     is_moved

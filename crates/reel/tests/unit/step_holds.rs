@@ -63,8 +63,9 @@ fn held_tries_see_one_list_and_a_waiting_publish_goes_first() {
                 if generation.load(Ordering::Acquire) != first {
                     moved.fetch_add(1, Ordering::Relaxed);
                 }
-                drop(guard);
+                // the time goes in before the hold lets go, so the publish the release lets through reads it
                 last_release.fetch_max(base.elapsed().as_nanos() as u64, Ordering::AcqRel);
+                drop(guard);
                 longest_try.fetch_max(holding.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 held += 1;
             }

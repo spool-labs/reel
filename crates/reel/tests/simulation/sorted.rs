@@ -6283,6 +6283,57 @@ fn a_dropped_index_comes_back_after_its_keys_are_deleted() {
     assert!(!swept.is_marked && !swept.is_dropped && swept.is_counted, "{kept} live keys fit an index of {} rows, and the dropped index stayed out: {swept:?}", SMALL_CAPACITY.0);
 }
 
+// a store whose target sits past its budget, as a node with max_memory runs, gives memory back while the host presses, grows again
+// once the pressure ends, and reads every key through both, with its target where the node set it
+#[test]
+fn a_raised_target_gives_back_under_pressure_and_grows_again() {
+    let io = SimulatedIo::new(Seed(47));
+    let budget = SIM_BUDGET.with(std::cell::Cell::get);
+    let most = ByteCount(budget.0 * 4);
+    let store = ReelStore::open(io.clone(), &StoreConfig { max_memory: Some(most), ..config(CAPACITY) }).expect("open");
+    assert_eq!(store.set_memory_target(most), most);
+    let model = fill_for_reopen(&store, &io, KEYS);
+    let written: Vec<Vec<u8>> = (0..KEYS).map(key).collect();
+    for _pass in 0..3 {
+        check(&store, &model, &written);
+        io.advance_clock(LOOK_APART);
+        settle(&io);
+    }
+    let grown = store.memory_report().memory_held;
+    let job = reel::engine::reserve_job::ReserveJob::new(Arc::clone(&store.state));
+    io.set_host_memory(reel::io::host_memory::HostMemory {
+        total: ByteCount(1 << 30),
+        available: ByteCount(0),
+        group_room: Some(ByteCount(0)),
+        group_limit: Some(ByteCount(1 << 30)),
+        group_anon_room: Some(ByteCount(0)),
+    });
+    let mut now = io.now().0;
+    for _step in 0..64 {
+        now += 100_000_000;
+        job.hold_to_target(now);
+    }
+    let pressed = store.memory_report();
+    println!("held {} grown, {} pressed after {} steps", grown.0, pressed.memory_held.0, pressed.pressed_steps);
+    assert!(pressed.pressed_steps > 0 && pressed.memory_held < grown, "the pressed store held {} against {} before", pressed.memory_held.0, grown.0);
+    check(&store, &model, &written);
+    io.set_host_memory(reel_sim::simulated_disk::SIMULATED_HOST);
+    now += 1;
+    job.hold_to_target(now);
+    job.hold_to_target(now + reel::pool_room::DECAY_NANOS);
+    for _pass in 0..3 {
+        check(&store, &model, &written);
+        io.advance_clock(LOOK_APART);
+        settle(&io);
+    }
+    let regrown = store.memory_report();
+    println!("held {} once the pressure ended, target {}", regrown.memory_held.0, regrown.memory_target.0);
+    assert!(regrown.memory_held > pressed.memory_held, "the store held {} after the pressure, {} under it", regrown.memory_held.0, pressed.memory_held.0);
+    assert_eq!(regrown.memory_target, most, "the pressure moved the target the node set");
+    check_all(&store, &model, KEYS, 49);
+    store.close().expect("close");
+}
+
 // a marked index whose rows on disk come to a little under its room drops and refills while writers add new keys all through, and
 // it drops once: the refill's new entries never push it into a second drop under its own refill
 #[test]

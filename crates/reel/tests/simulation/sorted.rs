@@ -6480,7 +6480,7 @@ fn a_dropped_index_refills_beside_writes() {
         let goes_on = store.state.sorted_refill_step(0, &mut refill).expect("a step");
         steps += 1;
         churn_round(&store, &mut model, steps, kept, &mut fresh);
-        if steps % 2 == 0 {
+        if steps.is_multiple_of(2) {
             seal(&store, &io);
         }
         now = io.now().0.max(now) + 1_000_000_000;

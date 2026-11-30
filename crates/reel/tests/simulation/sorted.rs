@@ -6282,11 +6282,11 @@ fn a_dropped_index_comes_back_after_its_keys_are_deleted() {
     assert!(!swept.is_marked && !swept.is_dropped && swept.is_counted, "{kept} live keys fit an index of {} rows, and the dropped index stayed out: {swept:?}", SMALL_CAPACITY.0);
 }
 
-// a store whose target sits past its budget, as a node with max_memory runs, gives memory back while the host presses. Once the
-// pressure ends and the decay passes, every pool's cap lifts so the store may grow into the target again, the target stays where
-// the node set it, and every key reads through both
+// a store whose target sits past its budget, as a node with max_memory runs, gives memory back while the host presses, down to
+// dropping its sorted index. Once the pressure ends and the decay passes, every pool's cap lifts so the store may grow into the
+// target again, the target stays where the node set it, the dropped index refills, and every key reads through all of it
 #[test]
-fn a_raised_target_gives_back_under_pressure_and_grows_again() {
+fn a_raised_target_gives_back_under_pressure_and_lifts_its_caps() {
     let io = SimulatedIo::new(Seed(47));
     let budget = SIM_BUDGET.with(std::cell::Cell::get);
     let most = ByteCount(budget.0 * 4);
@@ -6326,6 +6326,18 @@ fn a_raised_target_gives_back_under_pressure_and_grows_again() {
     assert!(store.state.pool_rooms.iter().filter(|room| room.is_paged()).all(|room| room.cap() == room.reserved()), "a pool stayed capped after the pressure");
     assert!(!after.is_target_short);
     assert_eq!(after.memory_target, most, "the pressure moved the target the node set");
+    check(&store, &model, &written);
+    // the jobs run again, and the index the pressure dropped comes back
+    for _round in 0..10 {
+        io.advance_clock(Nanoseconds(30_000_000_000));
+        settle(&io);
+    }
+    let reading = sorted_reading(&store);
+    let settled = store.memory_report();
+    println!("after ten quiet rounds: drops {} refills {} held {}, {reading:?}", settled.sorted_drops, settled.sorted_refills, settled.memory_held.0);
+    assert!(!reading.is_marked && !reading.is_dropped && reading.is_counted, "{reading:?}");
+    assert_eq!(settled.sorted_refills, settled.sorted_drops, "a dropped index stayed out under the raised target");
+    assert_eq!(settled.memory_target, most);
     check(&store, &model, &written);
     check_scans(&store, &model, &mut SeededRandom::new(Seed(149)));
     store.close().expect("close");

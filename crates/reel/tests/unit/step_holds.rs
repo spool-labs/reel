@@ -20,15 +20,22 @@ fn held_tries_see_one_list_and_a_waiting_publish_goes_first() {
     let is_done = AtomicBool::new(false);
     let (moved, unheld, longest_wait, publishes) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let longest_try = AtomicU64::new(0);
+    // when the last held try let go, from the test's start, so a publish counts only the time holds kept it out and leaves out
+    // its own time off the CPU after the last one went
+    let base = Instant::now();
+    let last_release = AtomicU64::new(0);
     // a publish that waited out the cap swaps in under a held try by design, so the try it moved is counted against it
     let capped = AtomicU64::new(0);
     thread::scope(|scope| {
         scope.spawn(|| {
             while !is_done.load(Ordering::Acquire) {
+                let asked = base.elapsed().as_nanos() as u64;
                 let (turn, waited) = holds.wait_to_publish();
+                // no hold starts while the turn is held, so every release counted here is of a try that held while it waited
+                let held_out = last_release.load(Ordering::Acquire).saturating_sub(asked).min(waited.as_nanos() as u64);
                 generation.fetch_add(1, Ordering::AcqRel);
                 drop(turn);
-                longest_wait.fetch_max(waited.as_nanos() as u64, Ordering::Relaxed);
+                longest_wait.fetch_max(held_out, Ordering::Relaxed);
                 if waited >= MOST_PUBLISH_WAIT {
                     capped.fetch_add(1, Ordering::Relaxed);
                 }
@@ -57,6 +64,7 @@ fn held_tries_see_one_list_and_a_waiting_publish_goes_first() {
                     moved.fetch_add(1, Ordering::Relaxed);
                 }
                 drop(guard);
+                last_release.fetch_max(base.elapsed().as_nanos() as u64, Ordering::AcqRel);
                 longest_try.fetch_max(holding.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 held += 1;
             }
@@ -69,17 +77,17 @@ fn held_tries_see_one_list_and_a_waiting_publish_goes_first() {
     let longest = Duration::from_nanos(longest_wait.load(Ordering::Relaxed));
     let longest_held = Duration::from_nanos(longest_try.load(Ordering::Relaxed));
     let published = publishes.load(Ordering::Relaxed);
-    println!("held tries moved {}, tries a waiting publish ran unheld {}, publishes {published}, longest publish wait {longest:?}, longest held try {longest_held:?}", moved.load(Ordering::Relaxed), unheld.load(Ordering::Relaxed));
+    println!("held tries moved {}, tries a waiting publish ran unheld {}, publishes {published}, longest time holds kept a publish out {longest:?}, longest held try {longest_held:?}", moved.load(Ordering::Relaxed), unheld.load(Ordering::Relaxed));
     // each capped publish may move the tries held while it waited, one per stepper at most
     let (moved, capped) = (moved.load(Ordering::Relaxed), capped.load(Ordering::Relaxed));
     assert!(moved <= capped * STEPPERS as u64, "{moved} held tries saw a publish between their looks, with {capped} publishes at the cap");
-    // a publish waits out the steppers inside a hold when it came and its own wake after the last, which a loaded host stretches. One
-    // that waited past half the cap and past twice the longest stay inside a hold had new holds start after it came
+    // a publish waits out the steppers inside a hold when it came. One that holds kept out past half the cap and past twice the
+    // longest stay inside a hold had new holds start after it came
     assert!(
         longest < MOST_PUBLISH_WAIT / 2 || longest <= longest_held * 2 + TRY_TIME,
-        "a publish waited {longest:?}, past half the cap and past the longest stay in a hold {longest_held:?}, so holds kept starting after it came"
+        "holds kept a publish out {longest:?}, past half the cap and past the longest stay in a hold {longest_held:?}, so holds kept starting after it came"
     );
-    assert!(capped == 0 || longest_held >= MOST_PUBLISH_WAIT, "a publish waited out the cap with no held try that long, so new holds kept it out");
+    assert!(longest < MOST_PUBLISH_WAIT || longest_held >= MOST_PUBLISH_WAIT, "holds kept a publish out the whole cap with no held try that long, so new holds kept it out");
     // each publish waits out at most the tries running when it came, so the publisher keeps pace with the steppers' tries
     assert!(published as usize >= TRIES / 2, "the publisher made {published} publishes beside {TRIES} held tries a stepper");
 }

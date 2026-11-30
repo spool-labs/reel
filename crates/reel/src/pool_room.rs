@@ -851,6 +851,11 @@ impl PoolRoom {
         self.cap.store(bytes.max(self.extent), Ordering::Release);
     }
 
+    /// Hold the room to this many bytes for a moment and return the cap it had, for the caller to put back
+    pub fn swap_cap(&self, bytes: usize) -> usize {
+        self.cap.swap(bytes.max(self.extent), Ordering::AcqRel)
+    }
+
     /// Give back every extent whose readers have all left since its release took it out of the ready set, and return the bytes
     pub fn finish_releases(&self) -> usize {
         let Some(slots) = &self.read_slots else {

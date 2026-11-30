@@ -314,3 +314,77 @@ fn a_read_cache_keeps_its_room() {
     // no read since that look, and a decay on it gives the room back
     assert!(cache.give_back_idle(2 + 2 * decay) > 0, "a cache quiet for a decay after its reads kept its room");
 }
+
+// one thread takes values of most of an extent into one shard in bursts and reads each back, while another runs the idle give-back
+// a decay apart and grows the room again, as the job does. Every hit returns the bytes that went in, and no reader's log runs onto
+// an extent the give-back is taking, which a debug build's guard turns into a fault. `pause` widens the gap between the shard's
+// unlock and the give-back, as a job preempted there would
+fn idle_give_back_beside_reads(pause: u64) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const LENGTH: usize = 12_000;
+    const RUN: std::time::Duration = std::time::Duration::from_secs(2);
+    reel::index::record_cache::IDLE_TRIM_PAUSE_MICROS.store(pause, Ordering::Release);
+    let past_before = reel::index::record_cache::IDLE_TRIM_PAST_ROOM.load(Ordering::Acquire);
+    let cache = RecordCache::fresh(CACHE_BYTES, None, CACHE_BYTES).expect("build cache");
+    let rooms = cache.rooms();
+    for room in &rooms {
+        room.grow_to(room.reserved()).expect("grow");
+    }
+    let shard_of = |offset: u64| (place_hash(SEGMENT.0, offset) >> 58) as usize % CACHE_SHARDS;
+    let offsets: Vec<u64> = (0..4_000_000_u64).filter(|offset| shard_of(*offset) == 0).take(200_000).collect();
+    let room = &rooms[0];
+    let is_done = AtomicBool::new(false);
+    let (trims, wrong, hits) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let decay = reel::pool_room::decay_nanos();
+            let mut now = 1_u64;
+            while !is_done.load(Ordering::Acquire) {
+                now += decay;
+                if cache.give_back_idle(now) > 0 {
+                    trims.fetch_add(1, Ordering::Relaxed);
+                    let _grown = room.grow_to(room.reserved());
+                }
+            }
+        });
+        scope.spawn(|| {
+            let mut out = Vec::new();
+            let started = std::time::Instant::now();
+            let mut at = 0_usize;
+            while started.elapsed() < RUN {
+                for _burst in 0..4 {
+                    let offset = offsets[at % offsets.len()];
+                    at += 1;
+                    let bytes = value(offset, LENGTH);
+                    read(&cache, offset, &bytes, &mut out);
+                    read(&cache, offset, &bytes, &mut out);
+                    if cache.get(SEGMENT, FileOffset(offset), KEY, &mut out) == CacheLookup::Hit {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        if out != bytes {
+                            wrong.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                let quiet = std::time::Instant::now();
+                while quiet.elapsed() < std::time::Duration::from_micros(30) {
+                    std::hint::spin_loop();
+                }
+            }
+            is_done.store(true, Ordering::Release);
+        });
+    });
+    reel::index::record_cache::IDLE_TRIM_PAUSE_MICROS.store(0, Ordering::Release);
+    let (trims, wrong, hits) = (trims.load(Ordering::Relaxed), wrong.load(Ordering::Relaxed), hits.load(Ordering::Relaxed));
+    let past = reel::index::record_cache::IDLE_TRIM_PAST_ROOM.load(Ordering::Acquire) - past_before;
+    println!("pause {pause} us: give-backs {trims}, hits {hits}, wrong {wrong}, logs past the room {past}");
+    assert!(trims > 0 && hits > 0, "the race never ran: {trims} give-backs, {hits} hits");
+    assert_eq!(wrong, 0, "a hit returned other bytes than went in");
+    assert_eq!(past, 0, "a reader's log ran onto extents the give-back took");
+}
+
+// both arms in one test, since they share the pause switch
+#[test]
+fn an_idle_give_back_beside_reads_keeps_every_value() {
+    idle_give_back_beside_reads(0);
+    idle_give_back_beside_reads(200);
+}

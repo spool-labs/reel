@@ -17,6 +17,12 @@ use crate::guard::hold;
 use crate::pool_room::{PoolRoom, decay_nanos};
 use crate::segment::segment_tail::SegmentNumber;
 
+/// Microseconds the idle give-back waits between letting a shard go and giving its extents back, so a test can widen that gap
+#[cfg(feature = "test-hooks")]
+pub static IDLE_TRIM_PAUSE_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Idle give-backs after which a shard's log ran past the room it kept, which a test reads
+#[cfg(feature = "test-hooks")]
+pub static IDLE_TRIM_PAST_ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Shards of the cache, each behind its own lock
 pub const CACHE_SHARDS: usize = 64;
 /// The largest value the cache holds. Bigger values stay in the page cache alone
@@ -536,12 +542,30 @@ impl RecordCache {
                 continue;
             }
             let extent = held.room.extent();
+            // the cap holds the log inside one extent while the extents past it go back, so a reader that takes the shard after
+            // the unlock can't follow the room onto them, as a cut does
+            let cap = held.room.swap_cap(extent);
             held.start_over(extent);
             held.quiet_since = 0;
             let room = Arc::clone(&held.room);
             drop(held);
+            #[cfg(feature = "test-hooks")]
+            {
+                let pause = IDLE_TRIM_PAUSE_MICROS.load(Ordering::Acquire);
+                if pause > 0 {
+                    std::thread::sleep(std::time::Duration::from_micros(pause));
+                }
+            }
             given += room.release_above(extent);
             room.note_idle_trim();
+            #[cfg(feature = "test-hooks")]
+            {
+                let held = hold(shard);
+                if !held.is_wrapped && held.head as usize > room.committed() {
+                    IDLE_TRIM_PAST_ROOM.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            room.set_cap(cap);
         }
         given
     }

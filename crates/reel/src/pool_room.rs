@@ -813,6 +813,12 @@ impl PoolRoom {
         given
     }
 
+    /// Note an idle trim of a room whose owner gave its bytes back itself, so the room grows its next step only once fill comes
+    pub fn note_idle_trim(&self) {
+        self.idle_used.store(self.used(), Ordering::Relaxed);
+        self.is_trimmed.store(true, Ordering::Release);
+    }
+
     /// Check the pool has readers that take no lock of it, the value pages, which are a cache of their own
     pub fn has_unlocked_readers(&self) -> bool {
         self.read_slots.is_some()

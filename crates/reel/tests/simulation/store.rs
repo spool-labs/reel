@@ -2451,3 +2451,84 @@ fn a_volume_flushes_alone() {
     assert!(matches!(store.flush_volume(missing), Err(StoreError::UnknownVolume { volume }) if volume == missing));
     store.close().expect("close");
 }
+
+/// A budget whose record cache shards grow past their first extent
+const RECORD_BUDGET: ByteCount = ByteCount(512 * 1024 * 1024);
+
+fn open_record_store(io: &SimulatedIo) -> Store {
+    ReelStore::open(io.clone(), &StoreConfig { memory_budget: RECORD_BUDGET, ..config(SyncPolicy::Never) }).expect("open")
+}
+
+// the record cache's bytes in memory, the most its shards hold at one extent each, and its hits
+fn record_cache_reading(store: &Store) -> (u64, u64, u64) {
+    let rooms = store.state.record_cache.rooms();
+    (rooms.iter().map(|room| room.committed() as u64).sum(), rooms.iter().map(|room| room.extent() as u64).sum(), store.state.record_cache.hits.total())
+}
+
+// values too long for their rows to keep, sealed, and read three times so the record cache takes them in, with a job pass between
+fn cached_values(store: &Store, io: &SimulatedIo, keys: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = (0..keys).map(|number| (key_of(number), vec![(number % 251) as u8; reel::index::entry_slab::MOST_INLINE_VALUE + 512])).collect();
+    for (key, value) in &rows {
+        store.put(COLUMN, key, value).expect("put");
+    }
+    store.seal_now();
+    settle(io);
+    read_all(store, io, &rows);
+    rows
+}
+
+// read every row once, every value whole, then let the jobs run
+fn read_all(store: &Store, io: &SimulatedIo, rows: &[(Vec<u8>, Vec<u8>)]) {
+    for _pass in 0..3 {
+        for (key, value) in rows {
+            assert_eq!(read(store, key).as_ref(), Some(value), "{key:?}");
+        }
+        io.advance_clock(TICK);
+        settle(io);
+    }
+}
+
+// a record cache whose values go a decay with no read gives its pages back down to one extent a shard, and once reads come back
+// its values come from their records and into the cache again
+#[test]
+fn an_unread_record_cache_gives_its_pages_back() {
+    let io = SimulatedIo::new(Seed(74));
+    let store = open_record_store(&io);
+    let rows = cached_values(&store, &io, 4_000);
+    let (filled, extents, hits) = record_cache_reading(&store);
+    let held = store.memory_report().memory_held;
+    assert!(filled > extents && hits > 0, "the reads cached {filled} bytes against {extents} of extents, {hits} hits");
+    for _round in 0..4 {
+        io.advance_clock(Nanoseconds(reel::pool_room::DECAY_NANOS / 2));
+        settle(&io);
+    }
+    let (idle, _extents, _hits) = record_cache_reading(&store);
+    let idle_held = store.memory_report().memory_held;
+    println!("record cache {filled} after the reads, {idle} after two decays with none, held {} then {}", held.0, idle_held.0);
+    assert!(idle <= extents, "an unread cache kept {idle} bytes past {extents} of one extent a shard");
+    assert!(idle_held < held, "the store held {} after the give-back against {} before", idle_held.0, held.0);
+    read_all(&store, &io, &rows);
+    let (again, _extents, again_hits) = record_cache_reading(&store);
+    println!("record cache {again} once the reads came back, hits {hits} then {again_hits}");
+    assert!(again > idle && again_hits > hits, "the reads that came back cached nothing: {again} bytes against {idle}, hits {again_hits} against {hits}");
+    store.close().expect("close");
+}
+
+// a record cache read all through the decay keeps its pages
+#[test]
+fn a_read_record_cache_keeps_its_pages() {
+    let io = SimulatedIo::new(Seed(75));
+    let store = open_record_store(&io);
+    let rows = cached_values(&store, &io, 4_000);
+    let (filled, _extents, hits) = record_cache_reading(&store);
+    for _round in 0..8 {
+        io.advance_clock(Nanoseconds(reel::pool_room::DECAY_NANOS / 4));
+        settle(&io);
+        read_all(&store, &io, &rows);
+    }
+    let (kept, _extents, kept_hits) = record_cache_reading(&store);
+    println!("record cache {filled} after the reads, {kept} after two decays of reads, hits {hits} then {kept_hits}");
+    assert!(kept_hits > hits, "the reads hit nothing");
+    assert!(kept >= filled, "a read cache gave back: {kept} against {filled}");
+    store.close().expect("close");
+}

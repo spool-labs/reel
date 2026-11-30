@@ -14,7 +14,7 @@ use reel_core::units::{ByteCount, FileOffset};
 use crate::engine::caller_activity::CallerCounts;
 use crate::growing_list::GrowingList;
 use crate::guard::hold;
-use crate::pool_room::PoolRoom;
+use crate::pool_room::{PoolRoom, decay_nanos};
 use crate::segment::segment_tail::SegmentNumber;
 
 /// Shards of the cache, each behind its own lock
@@ -79,6 +79,11 @@ pub struct CacheShard {
     most_seen: usize,
     /// Set when the index filled with room left to double, until the job doubles it
     wants_index: bool,
+    /// Hits and values taken in, which tell the job the shard is read
+    activity: u64,
+    /// The activity the job saw at its last look, and when it last saw it move, or 0 before it looks
+    seen_activity: u64,
+    quiet_since: u64,
 }
 
 /// What a cache read found
@@ -163,6 +168,9 @@ impl CacheShard {
             most_slots: slots,
             most_seen: seen,
             wants_index: false,
+            activity: 0,
+            seen_activity: 0,
+            quiet_since: 0,
         };
         shard.follow_room();
         Ok(shard)
@@ -387,6 +395,7 @@ impl CacheShard {
             self.remove_slot(slot);
             self.append(segment, offset, key, &out[at..]);
         }
+        self.activity += 1;
         CacheLookup::Hit
     }
 
@@ -412,7 +421,23 @@ impl CacheShard {
         if self.find(segment, offset).is_some() {
             return;
         }
+        self.activity += 1;
         self.append(segment, offset, key, value);
+    }
+
+    /// Look at the shard's reads for the job's idle give-back, and say whether it went a decay with no hit and no value taken in
+    /// while it holds more than one extent
+    fn is_idle(&mut self, now: u64) -> bool {
+        if self.room.committed() <= self.room.extent() {
+            self.quiet_since = 0;
+            return false;
+        }
+        if self.quiet_since == 0 || self.activity != self.seen_activity {
+            self.seen_activity = self.activity;
+            self.quiet_since = now.max(1);
+            return false;
+        }
+        now.saturating_sub(self.quiet_since) >= decay_nanos()
     }
 
     /// Double the index and its counts, and start the log over in the arena it holds, so every slot points at nothing. Say whether
@@ -493,6 +518,30 @@ impl RecordCache {
             }
             room.set_cap(room.extent());
             given += self.shorten_shard(shard);
+        }
+        given
+    }
+
+    /// Give back each shard that went a decay with no hit and no value taken in, down to one extent, and return the bytes given
+    /// back. Its log starts over there, and the job grows it again as values come in. The values it held read from their records
+    pub fn give_back_idle(&self, now: u64) -> usize {
+        #[cfg(feature = "test-hooks")]
+        if crate::engine::reserve_job::IDLE_GIVE_BACK_OFF.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut given = 0;
+        for shard in &self.shards {
+            let mut held = hold(shard);
+            if !held.is_idle(now) {
+                continue;
+            }
+            let extent = held.room.extent();
+            held.start_over(extent);
+            held.quiet_since = 0;
+            let room = Arc::clone(&held.room);
+            drop(held);
+            given += room.release_above(extent);
+            room.note_idle_trim();
         }
         given
     }

@@ -247,3 +247,70 @@ fn a_fresh_index_starts_small_and_doubles_on_the_job() {
     }
     assert!(fresh.value_count() > 0, "a doubled index took nothing in");
 }
+
+// the bytes a cache's arenas hold in memory, and the most they hold at one extent each
+fn arena_bytes(cache: &RecordCache) -> (usize, usize) {
+    let rooms = cache.rooms();
+    (rooms.iter().map(|room| room.committed()).sum(), rooms.iter().map(|room| room.extent()).sum())
+}
+
+// a grown cache full of values
+fn grown_cache() -> RecordCache {
+    let cache = RecordCache::fresh(CACHE_BYTES, None, CACHE_BYTES).expect("build cache");
+    for room in &cache.rooms() {
+        room.grow_to(room.reserved()).expect("grow");
+    }
+    for offset in 0..VALUES {
+        read_twice(&cache, offset, &value(offset, 200));
+    }
+    cache
+}
+
+// a cache with no hit and no value taken in for the decay starts every shard's log over in one extent and gives the rest back.
+// The values it dropped come in again from their records, intact
+#[test]
+fn an_unread_cache_gives_its_room_back() {
+    let cache = grown_cache();
+    let (before, extents) = arena_bytes(&cache);
+    assert!(before > extents && cache.value_count() > 0, "the cache held {before} bytes against {extents} of extents");
+    let decay = reel::pool_room::decay_nanos();
+    // the first look notes each shard's reads, and one short of the decay gives nothing
+    assert_eq!(cache.give_back_idle(1), 0);
+    assert_eq!(cache.give_back_idle(decay), 0, "a shard gave back before the decay");
+    let given = cache.give_back_idle(1 + decay);
+    let (after, _extents) = arena_bytes(&cache);
+    assert_eq!(after, extents, "an unread cache kept {after} bytes past one extent a shard");
+    assert_eq!(given, before - after);
+    assert_eq!(cache.value_count(), 0);
+    // reads come back: each value is read from its record, comes in on its second miss, and answers whole
+    for offset in 0..VALUES / 10 {
+        read_twice(&cache, offset, &value(offset, 200));
+    }
+    let mut out = Vec::new();
+    let hits = (0..VALUES / 10).filter(|&offset| cache.get(SEGMENT, FileOffset(offset), KEY, &mut out) == CacheLookup::Hit && out == value(offset, 200)).count();
+    assert!(hits > 0, "no value came back after the give-back");
+}
+
+// a cache read between the job's looks keeps every value and every page, and a later quiet decay still gives it back
+#[test]
+fn a_read_cache_keeps_its_room() {
+    let cache = grown_cache();
+    let (before, _extents) = arena_bytes(&cache);
+    let values = cache.value_count();
+    let decay = reel::pool_room::decay_nanos();
+    assert_eq!(cache.give_back_idle(1), 0);
+    // a hit in every shard before the next look
+    let mut out = Vec::new();
+    let mut read_shards = BTreeSet::new();
+    for offset in 0..VALUES {
+        if cache.get(SEGMENT, FileOffset(offset), KEY, &mut out) == CacheLookup::Hit {
+            read_shards.insert((place_hash(SEGMENT.0, offset) >> 58) as usize % CACHE_SHARDS);
+        }
+    }
+    assert_eq!(read_shards.len(), CACHE_SHARDS, "the reads missed a shard");
+    assert_eq!(cache.give_back_idle(1 + decay), 0, "a read cache gave back");
+    assert_eq!(arena_bytes(&cache).0, before);
+    assert_eq!(cache.value_count(), values);
+    // no read since that look, and a decay on it gives the room back
+    assert!(cache.give_back_idle(2 + 2 * decay) > 0, "a cache quiet for a decay after its reads kept its room");
+}

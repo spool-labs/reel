@@ -195,6 +195,8 @@ impl<Backend: Io> ReserveJob<Backend> {
             let _finished = room.finish_releases();
             let _given = room.release_idle(now);
         }
+        // a record cache shard that went a decay with no read of its values gives them and its pages back
+        let _given = self.state.record_cache.give_back_idle(now);
         let target = self.hold_to_target(now);
         self.step_idle_shares(now, target);
         self.wake_idle_jobs(now);

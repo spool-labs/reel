@@ -138,8 +138,8 @@ impl ScanPool {
         for offset in 0..count {
             let index = (first + offset) % count;
             if let Some(mut scan) = hold(&self.slots[index].0).take() {
-                // the scan goes back to the taker's own slot, so a caller whose scan a sweep took walks the slots once and not at
-                // every take
+                // the scan goes back to the taker's own slot, so a caller whose scan a sweep took walks the slots one time, and
+                // its later takes find the scan at home
                 scan.pool_slot = first;
                 return Some(scan);
             }

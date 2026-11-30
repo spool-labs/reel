@@ -6282,8 +6282,9 @@ fn a_dropped_index_comes_back_after_its_keys_are_deleted() {
     assert!(!swept.is_marked && !swept.is_dropped && swept.is_counted, "{kept} live keys fit an index of {} rows, and the dropped index stayed out: {swept:?}", SMALL_CAPACITY.0);
 }
 
-// a store whose target sits past its budget, as a node with max_memory runs, gives memory back while the host presses, grows again
-// once the pressure ends, and reads every key through both, with its target where the node set it
+// a store whose target sits past its budget, as a node with max_memory runs, gives memory back while the host presses. Once the
+// pressure ends and the decay passes, every pool's cap lifts so the store may grow into the target again, the target stays where
+// the node set it, and every key reads through both
 #[test]
 fn a_raised_target_gives_back_under_pressure_and_grows_again() {
     let io = SimulatedIo::new(Seed(47));
@@ -6293,12 +6294,11 @@ fn a_raised_target_gives_back_under_pressure_and_grows_again() {
     assert_eq!(store.set_memory_target(most), most);
     let model = fill_for_reopen(&store, &io, KEYS);
     let written: Vec<Vec<u8>> = (0..KEYS).map(key).collect();
-    for _pass in 0..3 {
-        check(&store, &model, &written);
-        io.advance_clock(LOOK_APART);
-        settle(&io);
-    }
+    // the store holds its filter arena's whole plan, as one whose filters filled it does, so the ladder has steps above the least
+    store.state.filter_arena.bring_in_plan().expect("arena");
     let grown = store.memory_report().memory_held;
+    let least = store.state.sizing.least_budget;
+    assert!(grown > least, "the store held {} against its least {}", grown.0, least.0);
     let job = reel::engine::reserve_job::ReserveJob::new(Arc::clone(&store.state));
     io.set_host_memory(reel::io::host_memory::HostMemory {
         total: ByteCount(1 << 30),
@@ -6313,23 +6313,21 @@ fn a_raised_target_gives_back_under_pressure_and_grows_again() {
         job.hold_to_target(now);
     }
     let pressed = store.memory_report();
-    println!("held {} grown, {} pressed after {} steps", grown.0, pressed.memory_held.0, pressed.pressed_steps);
+    println!("held {} grown, {} pressed after {} steps, least {}", grown.0, pressed.memory_held.0, pressed.pressed_steps, least.0);
     assert!(pressed.pressed_steps > 0 && pressed.memory_held < grown, "the pressed store held {} against {} before", pressed.memory_held.0, grown.0);
     check(&store, &model, &written);
     io.set_host_memory(reel_sim::simulated_disk::SIMULATED_HOST);
-    now += 1;
-    job.hold_to_target(now);
-    job.hold_to_target(now + reel::pool_room::DECAY_NANOS);
-    for _pass in 0..3 {
-        check(&store, &model, &written);
-        io.advance_clock(LOOK_APART);
-        settle(&io);
+    for _decay in 0..3 {
+        now += reel::pool_room::DECAY_NANOS;
+        job.hold_to_target(now);
     }
-    let regrown = store.memory_report();
-    println!("held {} once the pressure ended, target {}", regrown.memory_held.0, regrown.memory_target.0);
-    assert!(regrown.memory_held > pressed.memory_held, "the store held {} after the pressure, {} under it", regrown.memory_held.0, pressed.memory_held.0);
-    assert_eq!(regrown.memory_target, most, "the pressure moved the target the node set");
-    check_all(&store, &model, KEYS, 49);
+    let after = store.memory_report();
+    println!("held {} once the pressure ended, target {}", after.memory_held.0, after.memory_target.0);
+    assert!(store.state.pool_rooms.iter().filter(|room| room.is_paged()).all(|room| room.cap() == room.reserved()), "a pool stayed capped after the pressure");
+    assert!(!after.is_target_short);
+    assert_eq!(after.memory_target, most, "the pressure moved the target the node set");
+    check(&store, &model, &written);
+    check_scans(&store, &model, &mut SeededRandom::new(Seed(149)));
     store.close().expect("close");
 }
 

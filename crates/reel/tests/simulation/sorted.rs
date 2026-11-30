@@ -1049,8 +1049,8 @@ fn a_cover_applied_under_a_walk() {
     store.close().expect("close");
 }
 
-// rows past capacity set the index's mark under a walk, and the walk still shows every sealed key ahead of it. The mark stands
-// until an open rebuilds the index, and a reopen with room clears it
+// rows past capacity set the index's mark under a walk, and the walk still shows every sealed key ahead of it. Once deletes leave
+// the rows on disk under its room the index comes back with no open, and a reopen finds it whole
 #[test]
 fn a_mark_set_under_a_walk() {
     let io = SimulatedIo::new(Seed(15));
@@ -1086,7 +1086,7 @@ fn a_mark_set_under_a_walk() {
         model.remove(&key(number));
     }
     seal_all(&store, &io);
-    assert!(index().mark().is_some(), "the mark went before an open");
+    assert!(index().mark().is_none(), "the mark stood once the rows on disk fit the index");
     store.close().expect("close");
 
     let store = open(&io, SMALL_CAPACITY);
@@ -6102,4 +6102,241 @@ fn block_caches_keep_every_block_a_place_after_the_arena_takes_room() {
     assert_eq!(lost, 0, "{lost} of the blocks just put in went to shards that are away once the arena took room");
     let _ = (job, spot);
     store.close().expect("close");
+}
+
+// a resync fills a sorted index past its room with keys a sweep then deletes, and the keys left fit the index three times over.
+// The index has to come back with the store running, as it does at a reopen
+#[test]
+fn a_marked_index_comes_back_once_its_keys_are_deleted() {
+    const QUIET_ROUNDS: u64 = 20;
+    const QUIET_STEP: Nanoseconds = Nanoseconds(30_000_000_000);
+    let io = SimulatedIo::new(Seed(6));
+    let store = open(&io, SMALL_CAPACITY);
+    println!("cache ceilings at open: {:?}", store.memory_report().cache_ceilings);
+    let total = KEYS * 20;
+    let kept = SMALL_CAPACITY.0 / 3;
+    let mut model = Model::new();
+    for number in 0..total {
+        store.put(COLUMN, &key(number), b"track").expect("put");
+        model.insert(key(number), b"track".to_vec());
+    }
+    seal_all(&store, &io);
+    let filled = sorted_reading(&store);
+    println!("after the fill: {filled:?}, cache ceilings {:?}", store.memory_report().cache_ceilings);
+    assert!(filled.is_marked && filled.rows_past_capacity.0 > 0, "{filled:?}");
+    for number in kept..total {
+        store.delete(COLUMN, &key(number)).expect("delete");
+        model.remove(&key(number));
+    }
+    seal_all(&store, &io);
+    // long past the decay and a refill's back-off, with every job run dry at each step
+    for _round in 0..QUIET_ROUNDS {
+        io.advance_clock(QUIET_STEP);
+        settle(&io);
+    }
+    let swept = sorted_reading(&store);
+    println!("after the deletes and {QUIET_ROUNDS} quiet rounds: {swept:?}, cache ceilings {:?}", store.memory_report().cache_ceilings);
+    let written: Vec<Vec<u8>> = (0..total).step_by(37).map(key).collect();
+    check(&store, &model, &written);
+    store.close().expect("close");
+    drop(store);
+    let store = open(&io, SMALL_CAPACITY);
+    let reopened = sorted_reading(&store);
+    println!("after a reopen: {reopened:?}, cache ceilings {:?}", store.memory_report().cache_ceilings);
+    check(&store, &model, &written);
+    store.close().expect("close");
+    assert!(!reopened.is_marked, "a reopen left the mark: {reopened:?}");
+    assert!(!swept.is_marked, "{kept} live keys fit an index of {} rows, and the mark stood until a reopen: {swept:?}", SMALL_CAPACITY.0);
+}
+
+// a marked index drops and refills while writers put and a sweep deletes a slice each round, and reads and scans match the model
+// through it, with no reopen
+#[test]
+fn a_marked_index_refills_under_writers_and_a_sweep() {
+    const ROUNDS: u64 = 40;
+    const DELETE_ROUNDS: u64 = 10;
+    const ROUNDS_AFTER_DROP: u64 = 10;
+    const ROUND_STEP: Nanoseconds = Nanoseconds(15_000_000_000);
+    const QUIET_ROUNDS: u64 = 20;
+    const QUIET_STEP: Nanoseconds = Nanoseconds(30_000_000_000);
+    let io = SimulatedIo::new(Seed(7));
+    let store = open(&io, SMALL_CAPACITY);
+    let total = KEYS * 20;
+    let kept = SMALL_CAPACITY.0 / 3;
+    let mut model = Model::new();
+    for number in 0..total {
+        store.put(COLUMN, &key(number), b"track").expect("put");
+        model.insert(key(number), b"track".to_vec());
+    }
+    seal_all(&store, &io);
+    assert!(sorted_reading(&store).is_marked, "{:?}", sorted_reading(&store));
+    let per_round = (total - kept).div_ceil(DELETE_ROUNDS);
+    let (mut next_delete, mut fresh) = (kept, total);
+    let mut dropped_in = None;
+    let mut refilled_in = None;
+    for round in 0..ROUNDS {
+        let until = (next_delete + per_round).min(total);
+        for number in next_delete..until {
+            store.delete(COLUMN, &key(number)).expect("delete");
+            model.remove(&key(number));
+        }
+        next_delete = until;
+        for number in (round % 7..kept).step_by(7) {
+            let value = format!("round-{round}-{number}");
+            store.put(COLUMN, &key(number), value.as_bytes()).expect("put");
+            model.insert(key(number), value.into_bytes());
+        }
+        for _new in 0..2 {
+            store.put(COLUMN, &key(fresh), b"fresh").expect("put");
+            model.insert(key(fresh), b"fresh".to_vec());
+            fresh += 1;
+        }
+        if round % 4 == 3 {
+            seal(&store, &io);
+        }
+        io.advance_clock(ROUND_STEP);
+        settle(&io);
+        let memory = store.memory_report();
+        if dropped_in.is_none() && memory.sorted_drops > 0 {
+            dropped_in = Some(round);
+        }
+        if refilled_in.is_none() && memory.sorted_refills > 0 {
+            refilled_in = Some(round);
+        }
+        let sample: Vec<Vec<u8>> = (0..fresh).step_by(41).chain(0..kept).map(key).collect();
+        check(&store, &model, &sample);
+    }
+    println!("dropped in round {dropped_in:?}, refilled in round {refilled_in:?} of {ROUNDS}");
+    seal_all(&store, &io);
+    for _round in 0..QUIET_ROUNDS {
+        io.advance_clock(QUIET_STEP);
+        settle(&io);
+    }
+    let reading = sorted_reading(&store);
+    println!("after the sweep and {QUIET_ROUNDS} quiet rounds: {reading:?}");
+    let written: Vec<Vec<u8>> = (0..fresh).step_by(13).chain(0..kept).chain(total..fresh).map(key).collect();
+    check(&store, &model, &written);
+    check_scans(&store, &model, &mut SeededRandom::new(Seed(107)));
+    assert!(dropped_in.is_some_and(|round| round + ROUNDS_AFTER_DROP <= ROUNDS), "the index dropped in round {dropped_in:?}, too late for writes to land on it: {reading:?}");
+    assert!(refilled_in.is_some(), "the index never refilled beside the writes: {reading:?}");
+    assert!(!reading.is_marked && !reading.is_dropped && reading.is_counted, "{reading:?}");
+    store.close().expect("close");
+    drop(store);
+    let store = open(&io, SMALL_CAPACITY);
+    check(&store, &model, &written);
+    check_scans(&store, &model, &mut SeededRandom::new(Seed(108)));
+    store.close().expect("close");
+}
+
+// an index the host's pressure dropped while it was marked counts every entry it had as missed. Once deletes take most rows off
+// the disk, its refill plans from the rows on disk and brings it back with no reopen
+#[test]
+fn a_dropped_index_comes_back_after_its_keys_are_deleted() {
+    const QUIET_ROUNDS: u64 = 20;
+    const QUIET_STEP: Nanoseconds = Nanoseconds(30_000_000_000);
+    let io = SimulatedIo::new(Seed(8));
+    let store = open(&io, SMALL_CAPACITY);
+    let total = KEYS * 20;
+    let kept = SMALL_CAPACITY.0 / 3;
+    let mut model = Model::new();
+    for number in 0..total {
+        store.put(COLUMN, &key(number), b"track").expect("put");
+        model.insert(key(number), b"track".to_vec());
+    }
+    seal_all(&store, &io);
+    store.state.filter_arena.bring_in_plan().expect("arena");
+    let job = reel::engine::reserve_job::ReserveJob::new(Arc::clone(&store.state));
+    io.set_host_memory(reel::io::host_memory::HostMemory {
+        total: ByteCount(1 << 30),
+        available: ByteCount(0),
+        group_room: Some(ByteCount(0)),
+        group_limit: Some(ByteCount(1 << 30)),
+        group_anon_room: Some(ByteCount(0)),
+    });
+    let mut now = io.now().0;
+    for _step in 0..256 {
+        if store.memory_report().sorted_drops > 0 {
+            break;
+        }
+        now += 100_000_000;
+        job.hold_to_target(now);
+    }
+    io.set_host_memory(reel_sim::simulated_disk::SIMULATED_HOST);
+    let dropped = sorted_reading(&store);
+    println!("after the drop: {dropped:?}");
+    assert!(dropped.is_dropped && dropped.is_marked, "the pressed store kept its index: {dropped:?}");
+    for number in kept..total {
+        store.delete(COLUMN, &key(number)).expect("delete");
+        model.remove(&key(number));
+    }
+    seal_all(&store, &io);
+    for _round in 0..QUIET_ROUNDS {
+        io.advance_clock(QUIET_STEP);
+        settle(&io);
+    }
+    let swept = sorted_reading(&store);
+    println!("after the deletes and {QUIET_ROUNDS} quiet rounds: {swept:?}");
+    let written: Vec<Vec<u8>> = (0..total).step_by(37).chain(0..kept).map(key).collect();
+    check(&store, &model, &written);
+    check_scans(&store, &model, &mut SeededRandom::new(Seed(109)));
+    store.close().expect("close");
+    assert!(!swept.is_marked && !swept.is_dropped && swept.is_counted, "{kept} live keys fit an index of {} rows, and the dropped index stayed out: {swept:?}", SMALL_CAPACITY.0);
+}
+
+// a marked index whose rows on disk come to a little under its room drops and refills while writers add new keys all through, and
+// it drops once: the refill's new entries never push it into a second drop under its own refill
+#[test]
+fn a_refill_near_its_ceiling_beside_new_keys_drops_once() {
+    const ROUNDS: u64 = 40;
+    const ROUND_STEP: Nanoseconds = Nanoseconds(15_000_000_000);
+    const QUIET_ROUNDS: u64 = 10;
+    const QUIET_STEP: Nanoseconds = Nanoseconds(30_000_000_000);
+    let io = SimulatedIo::new(Seed(9));
+    let store = open(&io, SMALL_CAPACITY);
+    let total = KEYS * 20;
+    let mut model = Model::new();
+    for number in 0..total {
+        store.put(COLUMN, &key(number), b"track").expect("put");
+        model.insert(key(number), b"track".to_vec());
+    }
+    seal_all(&store, &io);
+    let ceiling = store.state.sorted_index(COLUMN).expect("an index").room().ceiling();
+    let fits = reel::index::sorted_keys::rows_for_bytes(WIDTH as usize, ByteCount(ceiling as u64)).0;
+    assert!(sorted_reading(&store).is_marked && fits < total, "{fits} rows fit, {total} written: {:?}", sorted_reading(&store));
+    let kept = fits * 8 / 10;
+    for number in kept..total {
+        store.delete(COLUMN, &key(number)).expect("delete");
+        model.remove(&key(number));
+    }
+    seal_all(&store, &io);
+    // writers add new keys all through, up to about nine tenths of what the room holds
+    let added_per_round = (fits / 10).div_ceil(ROUNDS);
+    let mut fresh = total;
+    for round in 0..ROUNDS {
+        for _new in 0..added_per_round {
+            store.put(COLUMN, &key(fresh), b"fresh").expect("put");
+            model.insert(key(fresh), b"fresh".to_vec());
+            fresh += 1;
+        }
+        if round % 4 == 3 {
+            seal(&store, &io);
+        }
+        io.advance_clock(ROUND_STEP);
+        settle(&io);
+        let sample: Vec<Vec<u8>> = (0..kept).step_by(17).chain(total..fresh).map(key).collect();
+        check(&store, &model, &sample);
+    }
+    seal_all(&store, &io);
+    for _round in 0..QUIET_ROUNDS {
+        io.advance_clock(QUIET_STEP);
+        settle(&io);
+    }
+    let reading = sorted_reading(&store);
+    let memory = store.memory_report();
+    println!("{fits} rows fit, {kept} kept, {} added: drops {}, refills {}, {reading:?}", fresh - total, memory.sorted_drops, memory.sorted_refills);
+    let written: Vec<Vec<u8>> = (0..kept).chain(total..fresh).chain((kept..total).step_by(29)).map(key).collect();
+    check(&store, &model, &written);
+    store.close().expect("close");
+    assert!(!reading.is_marked && reading.is_counted, "{reading:?}");
+    assert_eq!(memory.sorted_drops, 1, "the index dropped again under its own refill: {reading:?}");
 }

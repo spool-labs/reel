@@ -12,6 +12,7 @@ use reel_core::units::{RowCount, WritePlace};
 use crate::config::MAX_KEY_BYTES;
 use crate::engine::engine_state::EngineState;
 use crate::engine::read_path::{KeyRead, Located, SealedRow, WalkAsk, corruption};
+use crate::engine::reports::for_each_column;
 use crate::index::write_row::WriteRow;
 use crate::engine::recovery::{point_row, whole_columns, widen_row};
 use crate::segment::damage_list::DamagedRange;
@@ -703,6 +704,21 @@ impl<Backend: Io> EngineState<Backend> {
         });
     }
 
+    /// Count the rows a sorted column has in its volume's sealed segments, by the summaries. A fill gives each key one entry, so
+    /// this is the most a refill from segment 0 puts in
+    pub fn sorted_disk_rows(&self, column: ColumnId) -> RowCount {
+        let Some(info) = self.columns.get(column.0 as usize).copied().flatten() else {
+            return RowCount(0);
+        };
+        let mut rows = 0_u64;
+        for_each_column(&hold(&self.volumes[info.volume.0 as usize].summary), |_segment, facts| {
+            if facts.column == column {
+                rows = rows.saturating_add(facts.row_count.0);
+            }
+        });
+        RowCount(rows)
+    }
+
     /// Find a dropped sorted index of a volume the store has room to bring back, and start a refill from the newest segment down
     pub fn start_sorted_refill(&self, index: usize) -> Option<Refill> {
         for (id, sorted) in self.sorted.iter().enumerate() {
@@ -728,8 +744,8 @@ impl<Backend: Io> EngineState<Backend> {
                 continue;
             };
             let missed = sorted.past_capacity();
-            let rows = RowCount(missed.0 + sorted.entry_count().0);
-            let plan = planned_index_bytes(sorted.width(), rows).0 as usize;
+            sorted.note_disk_rows(self.sorted_disk_rows(ColumnId(id as u8)));
+            let plan = planned_index_bytes(sorted.width(), sorted.refill_rows()).0 as usize;
             if sorted.room().grow_to(plan).is_err() {
                 continue;
             }

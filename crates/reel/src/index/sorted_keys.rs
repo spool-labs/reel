@@ -55,6 +55,8 @@ pub const NO_PAGE: u32 = u32::MAX;
 pub const GRAVE_BIT: u32 = 1 << 31;
 /// An index with no mark serves every row from its entries
 pub const NO_MARK: u64 = u64::MAX;
+/// The disk row count of an index the reserve job hasn't looked at yet, which leaves a refill's rows at what it holds and missed
+pub const NO_DISK_ROWS: u64 = u64::MAX;
 /// Leaves fill this many thirds on average under random upserts, which sizes the pool from a row count
 pub const FILL_THIRDS: usize = 2;
 /// Most rows one pass merges into a leaf
@@ -217,6 +219,8 @@ pub struct SortedKeys {
     may_refill: std::sync::atomic::AtomicBool,
     /// When the last refill met a block it couldn't read, or 0
     refill_failed_at: AtomicU64,
+    /// The rows the column had in sealed segments when the reserve job last looked, or NO_DISK_ROWS before its first look
+    disk_rows: AtomicU64,
     /// Ticks a due refill waited for a seal or a merge output in flight
     refill_waits: AtomicU64,
     /// Segments a merge retired under a refill step
@@ -390,6 +394,7 @@ impl SortedKeys {
             is_dropped: std::sync::atomic::AtomicBool::new(false),
             may_refill: std::sync::atomic::AtomicBool::new(false),
             refill_failed_at: AtomicU64::new(0),
+            disk_rows: AtomicU64::new(NO_DISK_ROWS),
             refill_waits: AtomicU64::new(0),
             refill_skips: AtomicU64::new(0),
             drops: AtomicU64::new(0),
@@ -464,6 +469,23 @@ impl SortedKeys {
     /// Read how many rows found no room
     pub fn past_capacity(&self) -> RowCount {
         RowCount(self.past_capacity.load(Memory::Acquire))
+    }
+
+    /// Note the rows the column has in sealed segments now
+    pub fn note_disk_rows(&self, rows: RowCount) {
+        self.disk_rows.store(rows.0, Memory::Release);
+    }
+
+    /// Count the rows a refill needs room for. A marked index keeps its entries and takes in the rows it missed. A dropped index
+    /// fills from the rows on disk, as a reopen does, so it asks for those once they are fewer: a row it missed and a later
+    /// delete took off the disk needs no entry
+    pub fn refill_rows(&self) -> RowCount {
+        let entries = self.entries.load(Memory::Acquire);
+        let held = entries.saturating_add(self.past_capacity.load(Memory::Acquire));
+        if !self.is_dropped() {
+            return RowCount(held);
+        }
+        RowCount(held.min(self.disk_rows.load(Memory::Acquire).max(entries)))
     }
 
     /// Read the segment a read's footer search starts from, if rows have gone past the index

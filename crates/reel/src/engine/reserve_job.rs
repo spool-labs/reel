@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::AtomicBool;
 
+use reel_core::column_id::ColumnId;
 use reel_core::units::{ByteCount, FileOffset, Nanoseconds, RowCount};
 use crate::index::sorted_keys::planned_index_bytes;
 
@@ -452,10 +453,24 @@ impl<Backend: Io> ReserveJob<Backend> {
                     cache.absent_shards() > cache.shard_count() - limit
                 }) || are_pressed_away;
                 state.is_bringing_back.store(is_away, Ordering::Release);
-                for index in state.sorted.iter().flatten().filter(|index| index.mark().is_some()) {
-                    let rows = RowCount(index.past_capacity().0 + index.entry_count().0);
-                    let plan = planned_index_bytes(index.width(), rows).0 as usize;
-                    let ask = (refill_ceiling(plan) + index.room().extent()).saturating_sub(index.room().committed());
+                for (id, index) in state.sorted.iter().enumerate().filter_map(|(id, index)| Some((id, index.as_ref()?))).filter(|(_id, index)| index.mark().is_some()) {
+                    let plan_of = |rows: RowCount| planned_index_bytes(index.width(), rows).0 as usize;
+                    let ask_of = |plan: usize| (refill_ceiling(plan) + index.room().extent()).saturating_sub(index.room().committed());
+                    let disk_rows = state.sorted_disk_rows(ColumnId(id as u8));
+                    index.note_disk_rows(disk_rows);
+                    // a marked index its ceiling can't hold never refills as it stands: it keeps every entry, graves included, and
+                    // counts every row it missed. A dropped one fills again from the rows sealed since its drop the same way. A reopen
+                    // would fill it from the rows on disk, so once those fit, the index is dropped here and its refill brings them in
+                    // from segment 0
+                    let disk_plan = plan_of(disk_rows);
+                    let is_stuck = plan_of(index.refill_rows()) > index.room().ceiling();
+                    if is_stuck && pressed.is_none() && disk_plan <= index.room().ceiling() && ask_of(disk_plan) as u64 <= room {
+                        let _freed = state.drop_sorted(index);
+                        state.sorted_drops.fetch_add(1, Ordering::Relaxed);
+                        let _given = index.room().release_spare();
+                    }
+                    let plan = plan_of(index.refill_rows());
+                    let ask = ask_of(plan);
                     let may = pressed.is_none() && plan <= index.room().ceiling() && ask as u64 <= room;
                     if may && !index.may_refill() {
                         index.set_may_refill(true);

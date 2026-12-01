@@ -287,6 +287,63 @@ fn past_capacity_sets_a_mark() {
     assert_eq!(index.mark(), None);
 }
 
+// a mark keeps the floor its first missed row's call offered. Under it a row whose key has no entry is passed, one at or over it
+// goes in, and a key with an entry takes its newer row, by one upsert or many. A drop passes nothing, and after a clear the next
+// mark takes the floor of its own call
+#[test]
+fn a_mark_passes_rows_its_index_took_before_it() {
+    let index = SortedKeys::new(16, RowCount(1)).expect("build index");
+    let key_of = |key: u64| {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&key.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+        bytes
+    };
+    let offered = WritePlace(5_000_000);
+    let seal = Floors { offered, ..Floors::at(WritePlace(0)) };
+    let mut filled = 0;
+    loop {
+        let mut row = entry(offered.0 + filled, false);
+        row.segment = SegmentNumber(7);
+        match index.upsert(&key_of(filled), row, seal) {
+            Upserted::NoRoom => break,
+            upserted => assert_eq!(upserted, Upserted::Added),
+        }
+        filled += 1;
+    }
+    assert_eq!(index.mark(), Some(SegmentNumber(7)));
+    assert_eq!(index.add_floor(), offered);
+    // the lower half of the keys go, which gives their leaves' pages back
+    let mut half = [0; 16];
+    half[0] = 0x80;
+    index.remove_range(&[0; 16], Some(&half), WritePlace(u64::MAX));
+    let gone = (0..filled).find(|key| index.find(&key_of(*key)).is_none()).expect("a key that went");
+    let kept = (0..filled).find(|key| index.find(&key_of(*key)).is_some()).expect("a key that stayed");
+    let late = Floors { adds: index.add_floor(), offered: index.add_floor(), ..Floors::at(WritePlace(0)) };
+    assert_eq!(index.upsert(&key_of(gone), entry(offered.0 - 1, false), late), Upserted::Passed);
+    assert_eq!(index.find(&key_of(gone)), None);
+    let mut passed = Vec::new();
+    index.upsert_many(&key_of(gone), &[entry(offered.0 - 2, false)], late, |_row, upserted| passed.push(upserted));
+    assert_eq!(passed, vec![Upserted::Passed]);
+    assert_eq!(index.find(&key_of(gone)), None);
+    assert_eq!(index.upsert(&key_of(gone), entry(offered.0 * 3, false), late), Upserted::Added);
+    assert_eq!(index.upsert(&key_of(kept), entry(offered.0 * 2, false), late), Upserted::Replaced);
+    assert_eq!(index.mark(), Some(SegmentNumber(7)), "nothing found no room");
+    assert_eq!(index.check(), Ok(()));
+    // a drop leaves every row missing, so a refill passes none
+    let _freed = index.drop_entries(|| {});
+    assert_eq!(index.add_floor(), WritePlace(0));
+    let missed = index.past_capacity();
+    assert!(index.end_refill(SegmentNumber(0), missed, index.drop_count().expect("no drop runs")));
+    assert_eq!(index.add_floor(), WritePlace(0));
+    // the next mark takes the floor its own call offered
+    let mut key = 0;
+    let second = Floors { offered: WritePlace(9), ..Floors::at(WritePlace(0)) };
+    while index.upsert(&key_of(key), entry(offered.0 + key, false), second) != Upserted::NoRoom {
+        key += 1;
+    }
+    assert_eq!(index.add_floor(), WritePlace(9));
+}
+
 // a drop gives every page back and marks the index from segment 0 with every entry counted past capacity, the parts read empty,
 // and the index takes rows again and clears its mark once a refill puts them back
 #[test]

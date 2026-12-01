@@ -114,18 +114,20 @@ impl<Backend: Io> EngineState<Backend> {
     /// Read the floors a seal gives a sorted index. A seal hands the index one row a key, the key's newest in its segment, so an
     /// older row of a key in the sealing segment never comes, and the drop floor is the lowest place in the other open segments.
     /// The sealing segment's rows of other keys are not in the index yet, so the purge floor counts them too. Past a mark, sealed
-    /// rows are out of the index too, so nothing drops
+    /// rows are out of the index too, so nothing drops. Every row under the purge floor went to the index before, so a mark this
+    /// seal sets keeps that as its add floor, marked or not
     pub fn sorted_floor(&self, volume: &Volume<Backend>, index: &SortedKeys, sealing: OpenSlot) -> Floors {
-        if index.mark().is_some() {
-            return Floors::at(WritePlace(0));
-        }
         let claims = hold(&volume.claims);
         let next = WritePlace(self.places.last_given().0.saturating_add(1));
         let lowest = |others: bool| {
             let open = claims.open.iter().filter(|segment| (segment.slot != sealing || !others) && segment.row_count.0 > 0);
             open.map(|segment| segment.lowest_place).min().unwrap_or(next).min(next)
         };
-        Floors { drops: lowest(true), purges: lowest(false) }
+        let offered = lowest(false);
+        if index.mark().is_some() {
+            return Floors { offered, ..Floors::at(WritePlace(0)) };
+        }
+        Floors { drops: lowest(true), purges: offered, adds: WritePlace(0), offered }
     }
 
     /// Enter every open row of a sorted column into its index ahead of its seal, and say how many went in. A volume with a cover
@@ -158,7 +160,7 @@ impl<Backend: Io> EngineState<Backend> {
                 if let Some(floor) = floors.get_mut(segment.slot.0 as usize) {
                     // an entering never drops: a grave dropped here would take its key's sealed entry out while a cue under it still
                     // reads by the index, and nothing sends that cue to the footers until the seal. The grave goes in as an entry
-                    *floor = Some(Floors { drops: WritePlace(0), purges: lowest(None) });
+                    *floor = Some(Floors { drops: WritePlace(0), purges: lowest(None), adds: WritePlace(0), offered: lowest(None) });
                 }
             }
         }
@@ -622,12 +624,12 @@ impl<Backend: Io> EngineState<Backend> {
                         return;
                     }
                     if run.entries.len() == HOLD_ROWS {
-                        index.upsert_many(&run.keys, &run.entries, Floors::at(WritePlace(0)), |_row, _upserted| {});
+                        index.upsert_many(&run.keys, &run.entries, fill_floors(index), |_row, _upserted| {});
                         run.clear();
                     }
                     run.push(column, key, number, row);
                 });
-                index.upsert_many(&run.keys, &run.entries, Floors::at(WritePlace(0)), |_row, _upserted| {});
+                index.upsert_many(&run.keys, &run.entries, fill_floors(index), |_row, _upserted| {});
                 run.clear();
             }
             Ok(true)
@@ -680,7 +682,9 @@ impl<Backend: Io> EngineState<Backend> {
                             return;
                         }
                         let entry = KeyEntry { place: row.place, segment: number, offset: row.offset, length: row.length, is_grave: row.kind == RowKind::Grave };
-                        index.upsert(key, entry, Floors::at(WritePlace(0)));
+                        // a row the index took before its mark and whose key has no entry now lost it to a grave or a cover
+                        let adds = index.add_floor();
+                        index.upsert(key, entry, Floors { adds, offered: adds, ..Floors::at(WritePlace(0)) });
                     });
                 }
             });
@@ -1095,4 +1099,11 @@ impl ListOut<u8> for KeyBuffer {
     fn push_if_room(&mut self, item: u8) -> bool {
         self.push(item).is_ok()
     }
+}
+
+/// Read the floors a fill or a refill upserts under: nothing drops or purges, and while a mark stands a row its index took before
+/// the mark, whose key has no entry now, stays without one. A row past room sits at or above that floor
+fn fill_floors(index: &SortedKeys) -> Floors {
+    let adds = index.add_floor();
+    Floors { adds, offered: adds, ..Floors::at(WritePlace(0)) }
 }

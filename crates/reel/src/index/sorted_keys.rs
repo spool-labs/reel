@@ -55,6 +55,8 @@ pub const NO_PAGE: u32 = u32::MAX;
 pub const GRAVE_BIT: u32 = 1 << 31;
 /// An index with no mark serves every row from its entries
 pub const NO_MARK: u64 = u64::MAX;
+/// An add floor no mark has set yet, which adds every row
+pub const NO_FLOOR: u64 = u64::MAX;
 /// The disk row count of an index the reserve job hasn't looked at yet, which leaves a refill's rows at what it holds and missed
 pub const NO_DISK_ROWS: u64 = u64::MAX;
 /// Leaves fill this many thirds on average under random upserts, which sizes the pool from a row count
@@ -89,12 +91,17 @@ pub struct Floors {
     pub drops: WritePlace,
     /// A grave entry under this leaves a full leaf before it splits, since every row older than it is in the index
     pub purges: WritePlace,
+    /// A row under this whose key has no entry gets none. The index took every row under it before its mark, so that key's
+    /// entry went for a reason: a grave that dropped or purged, or a cover
+    pub adds: WritePlace,
+    /// A row of this call that finds no room sits at or above this place, so a mark it sets keeps every row under it
+    pub offered: WritePlace,
 }
 
 impl Floors {
-    /// Use one place for both floors
+    /// Drop and purge under one place, add every row, and keep no row a mark could skip
     pub const fn at(place: WritePlace) -> Self {
-        Self { drops: place, purges: place }
+        Self { drops: place, purges: place, adds: WritePlace(0), offered: WritePlace(0) }
     }
 }
 
@@ -111,6 +118,8 @@ pub enum Upserted {
     Dropped,
     /// The pool had no page for the row, so the index marked its segment
     NoRoom,
+    /// The key had no entry and the row sits under the add floor, so it stays without one
+    Passed,
 }
 
 /// Where a find left an entry: its part, leaf and slot, and the part's version then
@@ -197,6 +206,8 @@ pub struct SortedKeys {
     filled: Vec<AtomicU64>,
     entries: AtomicU64,
     mark: AtomicU64,
+    /// The add floor of the mark that stands: every row under it was offered before the mark, or NO_FLOOR for none known
+    add_floor: AtomicU64,
     past_capacity: AtomicU64,
     /// Goes up each time open rows go in ahead of their seal, before they leave the open counts
     entered: AtomicU64,
@@ -382,6 +393,7 @@ impl SortedKeys {
             filled: (0..PARTS).map(|_part| AtomicU64::new(0)).collect(),
             entries: AtomicU64::new(0),
             mark: AtomicU64::new(NO_MARK),
+            add_floor: AtomicU64::new(NO_FLOOR),
             past_capacity: AtomicU64::new(0),
             entered: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
@@ -504,6 +516,18 @@ impl SortedKeys {
         }
     }
 
+    /// Read the place under which a row whose key has no entry gets none while the mark stands: every row under it was offered
+    /// before the mark, so its key's entry went for a reason. Nothing is passed with no mark or no floor known
+    pub fn add_floor(&self) -> WritePlace {
+        if self.mark().is_none() {
+            return WritePlace(0);
+        }
+        match self.add_floor.load(Memory::Acquire) {
+            NO_FLOOR => WritePlace(0),
+            floor => WritePlace(floor),
+        }
+    }
+
     /// Let go of the values the leaves hold, a part at a time from a part that moves each call, until this many value pages are
     /// free or every part is done, and return the pages freed. Gets and scans of those keys read their records again, and reads
     /// that hold them back in fill the pages anew
@@ -529,6 +553,7 @@ impl SortedKeys {
 
     /// Mark the index at a segment whose rows it couldn't take, so reads from that segment on ask the footers until a refill
     pub fn mark_from(&self, segment: SegmentNumber) {
+        self.add_floor.fetch_min(0, Memory::AcqRel);
         self.mark.fetch_min(segment.0, Memory::AcqRel);
     }
 
@@ -544,10 +569,13 @@ impl SortedKeys {
             return false;
         }
         if self.past_capacity.load(Memory::Acquire) != missed.0 {
+            self.add_floor.fetch_min(0, Memory::AcqRel);
             self.mark.fetch_min(mark.0, Memory::AcqRel);
             return false;
         }
         self.past_capacity.fetch_sub(missed.0, Memory::AcqRel);
+        // a mark set from here on takes a floor of its own, and one set since the clear began keeps none and passes nothing
+        self.add_floor.store(NO_FLOOR, Memory::Release);
         true
     }
 
@@ -562,6 +590,8 @@ impl SortedKeys {
         self.is_dropped.store(true, Memory::Release);
         self.may_refill.store(false, Memory::Release);
         self.past_capacity.fetch_add(self.entries.load(Memory::Acquire), Memory::AcqRel);
+        // every row is missing now, so a refill adds each one
+        self.add_floor.fetch_min(0, Memory::AcqRel);
         self.mark.fetch_min(0, Memory::AcqRel);
         between();
         for part in 0..PARTS {
@@ -619,6 +649,7 @@ impl SortedKeys {
         let is_cleared = self.clear_mark(mark, missed);
         if is_cleared && self.drops.load(Memory::Acquire) != drops {
             self.past_capacity.fetch_add(missed.0, Memory::AcqRel);
+            self.add_floor.fetch_min(0, Memory::AcqRel);
             self.mark.fetch_min(mark.0, Memory::AcqRel);
             return false;
         }
@@ -692,6 +723,7 @@ impl SortedKeys {
         self.filled[part].store(tree.entries, Memory::Release);
         drop(tree);
         if upserted == Upserted::NoRoom {
+            self.add_floor.fetch_min(floors.offered.0, Memory::AcqRel);
             self.past_capacity.fetch_add(1, Memory::AcqRel);
             self.mark.fetch_min(entry.segment.0, Memory::AcqRel);
         }
@@ -709,7 +741,7 @@ impl SortedKeys {
             // a reader of the part waits for one short hold at most
             let held_from = at;
             while at < entries.len() && at - held_from < HOLD_ROWS && self.part_of(&keys[at * self.width..]) == part {
-                let merged = self.merge_into_leaf(&mut tree, keys, entries, at, floors.drops, &mut done);
+                let merged = self.merge_into_leaf(&mut tree, keys, entries, at, floors, &mut done);
                 if merged > 0 {
                     at += merged;
                     continue;
@@ -717,6 +749,7 @@ impl SortedKeys {
                 let key = PackedKey::new(&keys[at * self.width..(at + 1) * self.width]);
                 let upserted = self.upsert_in(&mut tree, &key, entries[at], floors);
                 if upserted == Upserted::NoRoom {
+                    self.add_floor.fetch_min(floors.offered.0, Memory::AcqRel);
                     self.past_capacity.fetch_add(1, Memory::AcqRel);
                     self.mark.fetch_min(entries[at].segment.0, Memory::AcqRel);
                 }
@@ -735,9 +768,10 @@ impl SortedKeys {
         keys: &[u8],
         entries: &[KeyEntry],
         first: usize,
-        floor: WritePlace,
+        floors: Floors,
         done: &mut impl FnMut(usize, Upserted),
     ) -> usize {
+        let floor = floors.drops;
         if tree.levels == 0 {
             return 0;
         }
@@ -771,7 +805,7 @@ impl SortedKeys {
             if is_found && is_dropped && entry.place.0 > self.entry_place(leaf, index) {
                 break;
             }
-            let is_insert = !is_found && !is_dropped;
+            let is_insert = !is_found && !is_dropped && entry.place >= floors.adds;
             if is_insert && inserts == room {
                 break;
             }
@@ -810,6 +844,10 @@ impl SortedKeys {
             }
             if entry.is_grave && entry.place < floor {
                 done(row, Upserted::Dropped);
+                continue;
+            }
+            if entry.place < floors.adds {
+                done(row, Upserted::Passed);
                 continue;
             }
             let index = index as usize;
@@ -851,6 +889,9 @@ impl SortedKeys {
             if is_dropped {
                 return Upserted::Dropped;
             }
+            if entry.place < floors.adds {
+                return Upserted::Passed;
+            }
             let Some(leaf) = self.take_page() else {
                 return Upserted::NoRoom;
             };
@@ -881,6 +922,9 @@ impl SortedKeys {
         }
         if is_dropped {
             return Upserted::Dropped;
+        }
+        if entry.place < floors.adds {
+            return Upserted::Passed;
         }
         if self.count(leaf) == self.leaf_capacity {
             self.purge_graves(tree, leaf, floors.purges);

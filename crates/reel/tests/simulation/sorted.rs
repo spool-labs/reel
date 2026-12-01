@@ -14,7 +14,7 @@ use reel::engine::open_segment::SegmentPhase;
 use reel::engine::reel_store::ReelStore;
 use reel::engine::rewrite_job::RewritePhase;
 use reel::guard::hold;
-use reel::index::sorted_keys::KeyEntry;
+use reel::index::sorted_keys::{KeyEntry, PURGE_GRAVES};
 use reel::record::codec::Codec;
 use reel::engine::store_scan::StoreScan;
 use reel::{ScanRange, from_key};
@@ -64,6 +64,14 @@ const DROPPED_KEYS: u64 = 64;
 const FILL_STEP: u64 = 16;
 // live keys sealed beside the dropped graves
 const MIXED_KEYS: u64 = 200;
+// keys a merge sim deletes most of, too few graves for a purge walk
+const MERGED_GRAVE_KEYS: u64 = 3_000;
+// keys a purge walk sim deletes most of
+const PURGED_GRAVE_KEYS: u64 = 20_000;
+// steps a purge walk sim waits for a walk to end
+const MOST_PURGE_STEPS: u64 = 200_000;
+// purge steps between a writer's rounds
+const PURGE_WRITE_EVERY: u64 = 64;
 // rounds of the store's own merges a test waits before it gives up
 const MOST_MERGE_ROUNDS: u64 = 2_000;
 
@@ -897,6 +905,134 @@ fn a_dropped_grave_stays_deleted_through_merges_under_a_mark() {
     // a merged value segment whose old value the cue still reads put that value in an output
     assert!(merged > 0, "no merge took a value segment");
     assert_eq!(back, 0, "deleted keys read back after merges carried their old values for the cue");
+    drop(cue);
+    store.close().expect("close");
+}
+
+// delete most of the keys of a store while a marked row older than every grave stays open, so the graves seal as entries, and
+// return the store's model, the written keys, the deleted ones and the open marked segment
+fn graves_kept_as_entries(store: &Store, io: &SimulatedIo, keys: u64) -> (Model, Vec<Vec<u8>>, Vec<Vec<u8>>, SegmentNumber) {
+    let volume = &store.state.volumes[0];
+    let mut model = Model::new();
+    // the marked row opens a lifetime segment first, and its place sits under every row after it
+    store.put_marked(COLUMN, &key(u64::MAX), b"open", MARK).expect("put");
+    model.insert(key(u64::MAX), b"open".to_vec());
+    let held = hold(&volume.claims).open.iter().find(|open| open.row_count.0 == 1).map(|open| open.number).expect("the marked segment");
+    let written: Vec<Vec<u8>> = (0..keys).map(key).collect();
+    for name in &written {
+        store.put(COLUMN, name, b"value").expect("put");
+        model.insert(name.clone(), b"value".to_vec());
+    }
+    seal_all_but(store, io, held);
+    let deleted: Vec<Vec<u8>> = written.iter().filter(|name| name[15] % 20 != 0).cloned().collect();
+    for name in &deleted {
+        store.delete(COLUMN, name).expect("delete");
+        model.remove(name);
+    }
+    seal_all_but(store, io, held);
+    (model, written, deleted, held)
+}
+
+// merges that drop graves hiding nothing take their entries out too, so the index comes down to the live keys with no walk
+#[test]
+fn merges_take_out_the_entries_of_the_graves_they_drop() {
+    let io = SimulatedIo::new(Seed(94));
+    let store = open(&io, CAPACITY);
+    let volume = &store.state.volumes[0];
+    volume.holds.compaction.store(true, Ordering::Release);
+    let index = || store.state.sorted_index(COLUMN).expect("an index");
+    let (model, written, deleted, _held) = graves_kept_as_entries(&store, &io, MERGED_GRAVE_KEYS);
+    assert!(index().grave_count().0 >= deleted.len() as u64 * 9 / 10, "the graves didn't stay as entries");
+    assert!(index().grave_count().0 < PURGE_GRAVES, "a purge walk could take these graves out");
+    seal_all(&store, &io);
+    volume.holds.compaction.store(false, Ordering::Release);
+    let mut rounds = 0;
+    while rounds < MOST_MERGE_ROUNDS && index().grave_count().0 > 0 {
+        io.advance_clock(LOOK_APART);
+        settle(&io);
+        rounds += 1;
+    }
+    let reading = report(&store).sorted_columns.iter().find(|reading| reading.column == COLUMN).copied().expect("a reading");
+    eprintln!("{rounds} rounds: {} graves left of {}, {} removed, {} entries for {} live keys", reading.graves.0, deleted.len(), reading.graves_removed, reading.used.0, model.len());
+    assert_eq!(reading.graves, RowCount(0), "graves stayed after the merges");
+    assert_eq!(reading.used, RowCount(model.len() as u64));
+    check(&store, &model, &written);
+    check_entries(&store, &model);
+    store.close().expect("close");
+}
+
+// a purge walk takes out graves only once the floor passes them: with an older row still open it takes none, and once that row
+// seals it takes every grave under the floor in steps, beside writers, while gets and scans at the tip and at a cue taken before
+// the deletes read right. A grave newer than an open row stays
+#[test]
+fn a_purge_walk_takes_out_the_graves_the_floor_passed() {
+    let io = SimulatedIo::new(Seed(95));
+    let store = open(&io, CAPACITY);
+    let volume = &store.state.volumes[0];
+    volume.holds.compaction.store(true, Ordering::Release);
+    let index = || store.state.sorted_index(COLUMN).expect("an index");
+    let mut model = Model::new();
+    store.put_marked(COLUMN, &key(u64::MAX), b"open", MARK).expect("put");
+    model.insert(key(u64::MAX), b"open".to_vec());
+    let held = hold(&volume.claims).open.iter().find(|open| open.row_count.0 == 1).map(|open| open.number).expect("the marked segment");
+    let written: Vec<Vec<u8>> = (0..PURGED_GRAVE_KEYS).map(key).collect();
+    for name in &written {
+        store.put(COLUMN, name, b"value").expect("put");
+        model.insert(name.clone(), b"value".to_vec());
+    }
+    seal_all_but(&store, &io, held);
+    let cue = store.cue().expect("cue");
+    let cued = model.clone();
+    for name in written.iter().filter(|name| name[15] % 20 != 0) {
+        store.delete(COLUMN, name).expect("delete");
+        model.remove(name);
+    }
+    seal_all_but(&store, &io, held);
+    let graves = index().grave_count();
+    assert!(graves.0 >= PURGE_GRAVES, "{graves:?} graves stayed as entries");
+    // the open marked row sits under every grave, so a walk takes none and waits for the floor
+    let mut job = CompactJob::new(Arc::clone(&store.state), 0);
+    let mut steps = 0;
+    while job.step_grave_purge() {
+        steps += 1;
+        assert!(steps < MOST_PURGE_STEPS, "the walk never ended");
+    }
+    assert!(steps > 0, "no walk ran");
+    assert_eq!(index().grave_count(), graves, "a grave over the floor went");
+    assert!(!job.step_grave_purge(), "a walk ran again with the floor where it was");
+    // the marked row seals, the floor passes the graves, and writers go on beside the walk
+    seal_all(&store, &io);
+    let (mut steps, mut written_late) = (0, 0u64);
+    let late = |number: u64| key(u64::MAX / 2 + number);
+    while job.step_grave_purge() {
+        steps += 1;
+        assert!(steps < MOST_PURGE_STEPS, "the walk never ended");
+        if steps % PURGE_WRITE_EVERY == 0 {
+            store.put(COLUMN, &late(written_late), b"late").expect("put");
+            model.insert(late(written_late), b"late".to_vec());
+            if written_late % 3 == 0 {
+                store.delete(COLUMN, &late(written_late)).expect("delete");
+                model.remove(&late(written_late));
+            }
+            written_late += 1;
+            seal_all(&store, &io);
+            let name = &written[(steps as usize * 7) % written.len()];
+            assert_eq!(read(&store, name).as_ref(), model.get(name), "step {steps}");
+        }
+    }
+    let reading = report(&store).sorted_columns.iter().find(|reading| reading.column == COLUMN).copied().expect("a reading");
+    eprintln!("{steps} steps: {} graves left of {}, {} removed, {} entries for {} live keys", reading.graves.0, graves.0, reading.graves_removed, reading.used.0, model.len());
+    assert!(reading.graves.0 * 20 < graves.0, "the walk left {} of {} graves", reading.graves.0, graves.0);
+    assert!(reading.graves_removed >= graves.0 * 19 / 20);
+    let all: Vec<Vec<u8>> = written.iter().cloned().chain((0..written_late).map(late)).collect();
+    check(&store, &model, &all);
+    let found = rows(store.iter_from(COLUMN, b"", Direction::Ascending).expect("scan"));
+    assert_eq!(found, model.iter().map(|(name, value)| (name.clone(), value.clone())).collect::<Vec<_>>());
+    let mut value = Vec::new();
+    for name in written.iter().step_by(13) {
+        let is_found = cue.get(COLUMN, name, &mut value).expect("get");
+        assert_eq!(is_found.then(|| value.clone()).as_ref(), cued.get(name), "the cue read {name:?} wrong");
+    }
     drop(cue);
     store.close().expect("close");
 }

@@ -130,7 +130,7 @@ impl JobKind {
 }
 
 /// Every kind of maintenance unit, in the order a report lists them
-pub const UNIT_KINDS: [UnitKind; 19] = [
+pub const UNIT_KINDS: [UnitKind; 20] = [
     UnitKind::WalkBlock,
     UnitKind::MergeRows,
     UnitKind::StripeCopy,
@@ -150,6 +150,7 @@ pub const UNIT_KINDS: [UnitKind; 19] = [
     UnitKind::HeldDrain,
     UnitKind::SlotRefill,
     UnitKind::SlotSweep,
+    UnitKind::GravePurge,
 ];
 
 /// A kind of maintenance unit. A job runs as units, and each kind's work is counted in what its line says
@@ -193,6 +194,8 @@ pub enum UnitKind {
     SlotRefill,
     /// Clearing a complete table's slots of gone segments, in buckets
     SlotSweep,
+    /// Taking the grave entries a sorted index's floor passed out of it, in leaves
+    GravePurge,
 }
 
 impl UnitKind {
@@ -577,6 +580,10 @@ pub struct CompleteReading {
 pub struct SortedReading {
     pub column: ColumnId,
     pub used: RowCount,
+    /// The graves among the entries
+    pub graves: RowCount,
+    /// Grave entries taken out since open, by merges that dropped their graves and by purge walks
+    pub graves_removed: u64,
     pub capacity: RowCount,
     pub rows_past_capacity: RowCount,
     pub is_marked: bool,

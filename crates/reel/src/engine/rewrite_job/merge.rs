@@ -308,6 +308,11 @@ impl<Backend: Io> RewriteJob<Backend> {
                 Ok(())
             },
             None if row.kind == RowKind::Grave && !self.is_unwalked && self.hides_nothing(volume, column, row)? => {
+                // nothing older of the key is left anywhere and places only grow, so its grave entry has nothing to answer for. The
+                // copying pass decides the row again and finds the entry gone
+                if let Some(index) = self.state.sorted_index(column) {
+                    let _removed = index.remove_grave(&self.key, row.place);
+                }
                 self.dropped_graves += 1;
                 self.lowest_dropped = WritePlace(0);
                 self.highest_replacement = self.highest_replacement.max(row.place);

@@ -67,6 +67,12 @@ pub const MERGE_ROWS: usize = 256;
 pub const HOLD_ROWS: usize = 256;
 /// Most entries one scan call looks at, graves among them, so a run of graves holds a part's lock this long and no more
 pub const MOST_LOOKED: usize = 256;
+/// Leaves one step of a purge walk goes through under a part's lock
+pub const PURGE_STEP_LEAVES: usize = 4;
+/// Grave entries an index holds before a purge walk goes over it
+pub const PURGE_GRAVES: u64 = 4_096;
+/// A purge walk waits for the graves to be one entry in this many, and for this share more before it walks again
+pub const PURGE_SHARE: u64 = 8;
 
 /// Where a key's newest sealed row sits
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -122,6 +128,19 @@ pub enum Upserted {
     Passed,
 }
 
+/// What one step of a purge walk did
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PurgeStep {
+    /// The grave entries that went
+    pub removed: u64,
+    /// The lowest place of a grave entry the step kept, or NO_FLOOR for none
+    pub lowest_kept: WritePlace,
+    /// The leaves the step went through
+    pub leaves: u64,
+    /// The key the next step starts from, or nothing once the part is done
+    pub next: Option<PackedKey>,
+}
+
 /// Where a find left an entry: its part, leaf and slot, and the part's version then
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LeafAt {
@@ -153,6 +172,8 @@ pub struct PartTree {
     pub first_leaf: u32,
     pub last_leaf: u32,
     pub entries: u64,
+    /// The graves among the entries
+    pub graves: u64,
     /// Moves at every change to the part, so a reader that noted where an entry sat can tell the spot still holds it
     pub version: u64,
 }
@@ -205,6 +226,14 @@ pub struct SortedKeys {
     /// Each part's entry count, set under its lock, so a scan passes an empty part with no lock taken
     filled: Vec<AtomicU64>,
     entries: AtomicU64,
+    /// The graves among the entries, kept beside each part's own count
+    graves: AtomicU64,
+    /// Grave entries taken out since open, by merges that dropped their graves and by purge walks
+    graves_removed: AtomicU64,
+    /// The graves the last whole purge walk left, which the next waits to grow past
+    purge_graves_after: AtomicU64,
+    /// The lowest place of a grave the last whole purge walk kept, which the next waits for the floor to pass. 0 arms a walk
+    purge_kept_after: AtomicU64,
     mark: AtomicU64,
     /// The add floor of the mark that stands: every row under it was offered before the mark, or NO_FLOOR for none known
     add_floor: AtomicU64,
@@ -281,6 +310,7 @@ impl PartTree {
             first_leaf: NO_PAGE,
             last_leaf: NO_PAGE,
             entries: 0,
+            graves: 0,
             version: 0,
         }
     }
@@ -392,6 +422,10 @@ impl SortedKeys {
             parts: Shards((0..PARTS).map(|_part| std::sync::RwLock::new(PartTree::empty())).collect()),
             filled: (0..PARTS).map(|_part| AtomicU64::new(0)).collect(),
             entries: AtomicU64::new(0),
+            graves: AtomicU64::new(0),
+            graves_removed: AtomicU64::new(0),
+            purge_graves_after: AtomicU64::new(0),
+            purge_kept_after: AtomicU64::new(0),
             mark: AtomicU64::new(NO_MARK),
             add_floor: AtomicU64::new(NO_FLOOR),
             past_capacity: AtomicU64::new(0),
@@ -460,6 +494,78 @@ impl SortedKeys {
     /// Count the entries, graves among them
     pub fn entry_count(&self) -> RowCount {
         RowCount(self.entries.load(Memory::Acquire))
+    }
+
+    /// Count the graves among the entries
+    pub fn grave_count(&self) -> RowCount {
+        RowCount(self.graves.load(Memory::Acquire))
+    }
+
+    /// Count the grave entries taken out since open
+    pub fn graves_removed(&self) -> u64 {
+        self.graves_removed.load(Memory::Relaxed)
+    }
+
+    /// Check a purge walk may go over the index now: it has no mark and wasn't dropped, its graves are many and a share of its
+    /// entries, and since the last whole walk the floor passed a grave that walk kept or the graves grew by a share. The floor is
+    /// read last, and only when the rest holds
+    pub fn is_purge_due(&self, floor: impl FnOnce() -> WritePlace) -> bool {
+        if self.mark().is_some() || self.is_dropped() {
+            return false;
+        }
+        let graves = self.graves.load(Memory::Acquire);
+        if graves < PURGE_GRAVES || graves.saturating_mul(PURGE_SHARE) < self.entries.load(Memory::Acquire) {
+            return false;
+        }
+        let after = self.purge_graves_after.load(Memory::Acquire);
+        graves >= after.saturating_add((after / PURGE_SHARE).max(PURGE_GRAVES)) || floor().0 > self.purge_kept_after.load(Memory::Acquire)
+    }
+
+    /// Note a purge walk went over every part: the graves it left and the lowest place of a grave it kept
+    pub fn end_purge(&self, lowest_kept: WritePlace) {
+        self.purge_graves_after.store(self.graves.load(Memory::Acquire), Memory::Release);
+        self.purge_kept_after.store(lowest_kept.0, Memory::Release);
+    }
+
+    /// Let the next purge walk go once the graves are many enough, as the end of a refill does
+    pub fn arm_purge(&self) {
+        self.purge_graves_after.store(0, Memory::Release);
+        self.purge_kept_after.store(0, Memory::Release);
+    }
+
+    /// Take the grave entries under the floor out of a few leaves of one part, from a key on, and say what went. A leaf that sheds
+    /// every entry leaves the tree. Nothing goes while a mark stands: the index lacks rows past it, and a grave may hide one. The
+    /// caller reads the floor before this takes the part's lock
+    pub fn purge_step(&self, part: usize, from: Option<&PackedKey>, floor: WritePlace) -> PurgeStep {
+        let mut step = PurgeStep { removed: 0, lowest_kept: WritePlace(NO_FLOOR), leaves: 0, next: None };
+        let mut tree = self.write_part(part);
+        if tree.levels == 0 || self.mark().is_some() {
+            return step;
+        }
+        let mut leaf = match from {
+            Some(key) => self.descend(&tree, key, &mut PagePath::new()),
+            None => tree.first_leaf,
+        };
+        while leaf != NO_PAGE && step.leaves < PURGE_STEP_LEAVES as u64 {
+            let next = self.next(leaf);
+            let first = self.key_at(leaf, self.leaf_entry(0));
+            let (went, lowest_kept) = self.purge_graves(&mut tree, leaf, floor);
+            step.removed += went;
+            step.lowest_kept = step.lowest_kept.min(lowest_kept);
+            if self.count(leaf) == 0 {
+                let mut path = PagePath::new();
+                let _leaf = self.descend(&tree, &first, &mut path);
+                self.remove_leaf(&mut tree, &path, leaf);
+            }
+            step.leaves += 1;
+            leaf = next;
+        }
+        if leaf != NO_PAGE && tree.levels > 0 {
+            step.next = Some(self.key_at(leaf, self.leaf_entry(0)));
+        }
+        self.filled[part].store(tree.entries, Memory::Release);
+        self.graves_removed.fetch_add(step.removed, Memory::Relaxed);
+        step
     }
 
     /// Read the rows the column was told to hold
@@ -599,11 +705,12 @@ impl SortedKeys {
             if tree.levels > 0 {
                 self.give_tree(tree.root, tree.levels);
             }
-            let (entries, version) = (tree.entries, tree.version);
+            let (entries, graves, version) = (tree.entries, tree.graves, tree.version);
             *tree = PartTree { version, ..PartTree::empty() };
             self.filled[part].store(0, Memory::Release);
             drop(tree);
             self.entries.fetch_sub(entries, Memory::AcqRel);
+            self.graves.fetch_sub(graves, Memory::AcqRel);
         }
         self.drops.fetch_add(1, Memory::AcqRel);
         self.room.free_pages().saturating_sub(before)
@@ -656,6 +763,10 @@ impl SortedKeys {
         if is_cleared || self.mark().is_none() {
             self.is_dropped.store(false, Memory::Release);
             self.refill_failed_at.store(0, Memory::Release);
+        }
+        // a refill brings back every grave on disk, so the next purge walk may go at once
+        if is_cleared {
+            self.arm_purge();
         }
         is_cleared
     }
@@ -829,12 +940,15 @@ impl SortedKeys {
                 done(row, Upserted::Kept);
                 continue;
             }
+            let was_grave = self.is_grave_at(leaf, index);
             self.write_tail(leaf, index, &EntryWords::of(&entry));
+            self.note_grave_change(tree, was_grave, entry.is_grave);
             done(row, Upserted::Replaced);
         }
         // then the inserts from the last, each run of old entries moved once
         let mut end = count;
         let mut write = count + inserts;
+        let mut grave_inserts = 0;
         for offset in (0..rows).rev() {
             let (index, is_found) = plan[offset];
             let row = first + offset;
@@ -861,11 +975,14 @@ impl SortedKeys {
             }
             self.write_tail(leaf, write, &EntryWords::of(&entry));
             end = index;
+            grave_inserts += u64::from(entry.is_grave);
             done(row, Upserted::Added);
         }
         self.set_count(leaf, count + inserts);
         tree.entries += inserts as u64;
         self.entries.fetch_add(inserts as u64, Memory::AcqRel);
+        tree.graves += grave_inserts;
+        self.graves.fetch_add(grave_inserts, Memory::AcqRel);
         rows
     }
 
@@ -902,6 +1019,7 @@ impl SortedKeys {
                 first_leaf: leaf,
                 last_leaf: leaf,
                 entries: 0,
+                graves: 0,
                 version: tree.version,
             };
         }
@@ -917,7 +1035,9 @@ impl SortedKeys {
                 self.remove_at(tree, &path, leaf, index);
                 return Upserted::Dropped;
             }
+            let was_grave = self.is_grave_at(leaf, index);
             self.write_tail(leaf, index, &words);
+            self.note_grave_change(tree, was_grave, entry.is_grave);
             return Upserted::Replaced;
         }
         if is_dropped {
@@ -927,7 +1047,7 @@ impl SortedKeys {
             return Upserted::Passed;
         }
         if self.count(leaf) == self.leaf_capacity {
-            self.purge_graves(tree, leaf, floors.purges);
+            let _purged = self.purge_graves(tree, leaf, floors.purges);
             if self.count(leaf) == self.leaf_capacity {
                 if !self.split_leaf(tree, &path, leaf, key) {
                     return Upserted::NoRoom;
@@ -940,6 +1060,7 @@ impl SortedKeys {
         self.insert_at(leaf, index, key, &words);
         tree.entries += 1;
         self.entries.fetch_add(1, Memory::AcqRel);
+        self.note_grave_change(tree, false, entry.is_grave);
         Upserted::Added
     }
 
@@ -961,6 +1082,30 @@ impl SortedKeys {
         let base = self.leaf_entry(index) + self.key_words;
         self.store(leaf, base + 2, segment);
         self.store(leaf, base + 3, offset);
+        true
+    }
+
+    /// Take a key's entry out when it is the grave at this place, and say whether it went. A merge calls this for a grave it drops,
+    /// which hides nothing: no older row of the key is left, so the key reads absent with no entry as it did with the grave
+    pub fn remove_grave(&self, key: &[u8], place: WritePlace) -> bool {
+        if key.len() != self.width {
+            return false;
+        }
+        let part = self.part_of(key);
+        let mut tree = self.write_part(part);
+        if tree.levels == 0 {
+            return false;
+        }
+        let packed = PackedKey::new(key);
+        let mut path = PagePath::new();
+        let leaf = self.descend(&tree, &packed, &mut path);
+        let (index, is_found) = self.leaf_search(leaf, &packed);
+        if !is_found || !self.is_grave_at(leaf, index) || self.entry_place(leaf, index) != place.0 {
+            return false;
+        }
+        self.remove_at(&mut tree, &path, leaf, index);
+        self.filled[part].store(tree.entries, Memory::Release);
+        self.graves_removed.fetch_add(1, Memory::Relaxed);
         true
     }
 
@@ -1012,6 +1157,10 @@ impl SortedKeys {
                 }
                 if !is_past_end && self.entry_place(leaf, index) < below.0 {
                     removed += 1;
+                    if self.is_grave_at(leaf, index) {
+                        tree.graves -= 1;
+                        self.graves.fetch_sub(1, Memory::AcqRel);
+                    }
                     continue;
                 }
                 if kept != index {
@@ -1400,6 +1549,7 @@ impl SortedKeys {
     /// Check every part's tree holds its keys in order with every link and count right, for tests
     pub fn check(&self) -> Result<(), String> {
         let mut total = 0;
+        let mut total_graves = 0;
         let mut pages = 0;
         for part in 0..PARTS {
             let tree = self.parts.read(part);
@@ -1413,6 +1563,7 @@ impl SortedKeys {
             }
             let mut previous = NO_PAGE;
             let mut entries = 0;
+            let mut graves = 0;
             for (at, &leaf) in leaves.iter().enumerate() {
                 let next = leaves.get(at + 1).copied().unwrap_or(NO_PAGE);
                 if self.previous(leaf) != previous || self.next(leaf) != next {
@@ -1425,6 +1576,7 @@ impl SortedKeys {
                     if first_byte(&self.key_at(leaf, self.leaf_entry(index))) != part {
                         return Err(format!("part {part}: a key of another part"));
                     }
+                    graves += u64::from(self.is_grave_at(leaf, index));
                 }
                 entries += self.count(leaf) as u64;
                 previous = leaf;
@@ -1435,10 +1587,17 @@ impl SortedKeys {
             if entries != tree.entries {
                 return Err(format!("part {part}: counts {} entries and holds {entries}", tree.entries));
             }
+            if graves != tree.graves {
+                return Err(format!("part {part}: counts {} graves and holds {graves}", tree.graves));
+            }
             total += entries;
+            total_graves += graves;
         }
         if total != self.entries.load(Memory::Acquire) {
             return Err(format!("the index counts {} entries and holds {total}", self.entries.load(Memory::Acquire)));
+        }
+        if total_graves != self.graves.load(Memory::Acquire) {
+            return Err(format!("the index counts {} graves and holds {total_graves}", self.graves.load(Memory::Acquire)));
         }
         if pages + self.free_pages() != self.page_count() {
             return Err(format!("{pages} pages in trees and {} free of {}", self.free_pages(), self.page_count()));
@@ -1609,6 +1768,8 @@ impl SortedKeys {
 
     /// Take an entry out of a leaf, and the leaf out of the tree when it empties
     fn remove_at(&self, tree: &mut PartTree, path: &PagePath, leaf: u32, index: usize) {
+        let was_grave = self.is_grave_at(leaf, index);
+        self.note_grave_change(tree, was_grave, false);
         let count = self.count(leaf);
         self.copy_within(leaf, self.leaf_entry(index + 1), self.leaf_entry(index), (count - index - 1) * self.leaf_stride);
         self.set_count(leaf, count - 1);
@@ -1619,16 +1780,22 @@ impl SortedKeys {
         }
     }
 
-    /// Take graves under the floor out of a full leaf before it splits. The leaf takes a row next, so it never empties here
-    fn purge_graves(&self, tree: &mut PartTree, leaf: u32, floor: WritePlace) {
+    /// Take graves under the floor out of a leaf, and say how many went and the lowest place of a grave that stayed. A full leaf
+    /// sheds them before it splits, and a purge walk from any leaf, which may empty it
+    fn purge_graves(&self, tree: &mut PartTree, leaf: u32, floor: WritePlace) -> (u64, WritePlace) {
         let count = self.count(leaf);
         let mut kept = 0;
+        let mut lowest_kept = NO_FLOOR;
         for index in 0..count {
             let tail = self.leaf_entry(index) + self.key_words;
             let high = self.load(leaf, tail);
             let place = (u64::from(high & !GRAVE_BIT) << 32) | u64::from(self.load(leaf, tail + 1));
-            if high & GRAVE_BIT != 0 && place < floor.0 {
+            let is_grave = high & GRAVE_BIT != 0;
+            if is_grave && place < floor.0 {
                 continue;
+            }
+            if is_grave {
+                lowest_kept = lowest_kept.min(place);
             }
             if kept != index {
                 self.copy_within(leaf, self.leaf_entry(index), self.leaf_entry(kept), self.leaf_stride);
@@ -1636,9 +1803,36 @@ impl SortedKeys {
             kept += 1;
         }
         let went = (count - kept) as u64;
+        // a count write lets go of the leaf's held values, so a leaf that shed nothing keeps them
+        if went == 0 {
+            return (0, WritePlace(lowest_kept));
+        }
         self.set_count(leaf, kept);
         tree.entries -= went;
         self.entries.fetch_sub(went, Memory::AcqRel);
+        tree.graves -= went;
+        self.graves.fetch_sub(went, Memory::AcqRel);
+        (went, WritePlace(lowest_kept))
+    }
+
+    /// Check the entry at a leaf's slot is a grave
+    fn is_grave_at(&self, leaf: u32, index: usize) -> bool {
+        self.load(leaf, self.leaf_entry(index) + self.key_words) & GRAVE_BIT != 0
+    }
+
+    /// Count an entry that was or wasn't a grave and is or isn't one now, in its part and in the index
+    fn note_grave_change(&self, tree: &mut PartTree, was_grave: bool, is_grave: bool) {
+        match (was_grave, is_grave) {
+            (false, true) => {
+                tree.graves += 1;
+                self.graves.fetch_add(1, Memory::AcqRel);
+            },
+            (true, false) => {
+                tree.graves -= 1;
+                self.graves.fetch_sub(1, Memory::AcqRel);
+            },
+            _same => {},
+        }
     }
 
     /// Unlink an empty leaf and give its page back, with any inner page it leaves empty, and fold a root left with one child

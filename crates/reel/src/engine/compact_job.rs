@@ -19,7 +19,7 @@ use reel_core::units::{ByteCount, Nanoseconds, WritePlace};
 
 use crate::engine::reports::thread_cpu;
 use crate::config::MAX_KEY_BYTES;
-use crate::engine::complete_path::{REFILL_STEP_BLOCKS, Refill};
+use crate::engine::complete_path::{GravePurge, REFILL_STEP_BLOCKS, Refill};
 use crate::engine::cover_apply::is_in_range;
 use crate::engine::engine_state::EngineState;
 use crate::engine::load_state::{Load, Owed, Refusal, is_deferring, is_holding_asks, is_reclaim_wanted, refusal_wait};
@@ -34,6 +34,7 @@ use crate::io::job::JobStep;
 use crate::io::{InPlace, Io, IoFile, in_place};
 use crate::fixed_list::FixedList;
 use crate::index::complete_table::{COMPLETE_SHARDS, CompleteTable, SWEEP_STEP_BUCKETS};
+use crate::index::sorted_keys::PURGE_STEP_LEAVES;
 use crate::row_kind::RowKind;
 use crate::segment::block_entry::KeyBound;
 use crate::segment::footer_reader::FooterReader;
@@ -144,6 +145,7 @@ pub struct CompactJob<Backend: Io> {
     pick_retry: Option<(Nanoseconds, Load)>,
     refill: Option<Refill>,
     sorted_refill: Option<Refill>,
+    grave_purge: Option<GravePurge>,
     refill_key: FixedList<u8>,
     refill_below: u64,
     refill_reader: FooterReader,
@@ -204,6 +206,7 @@ impl<Backend: Io> CompactJob<Backend> {
             end: FixedList::on_heap(MAX_KEY_BYTES as usize + 1),
             refill: None,
             sorted_refill: None,
+            grave_purge: None,
             refill_key: FixedList::on_heap(MAX_KEY_BYTES as usize),
             refill_below: u64::MAX,
             sweep: None,
@@ -309,7 +312,7 @@ impl<Backend: Io> CompactJob<Backend> {
         // a refill or a sweep takes one step and the rest still runs, so a long pass holds back no pick and no merge
         let started = self.state.io.now();
         let cpu_started = thread_cpu();
-        self.did_background = self.step_refill() || self.step_sorted_refill() || self.step_sweep();
+        self.did_background = self.step_refill() || self.step_sorted_refill() || self.step_sweep() || self.step_grave_purge();
         if let Some((kind, work)) = self.unit.take() {
             self.state.note_unit(kind, work, started, cpu_started);
         }
@@ -539,6 +542,21 @@ impl<Backend: Io> CompactJob<Backend> {
         self.unit = Some((UnitKind::SlotRefill, u64::from(REFILL_STEP_BLOCKS)));
         let goes_on = state.sorted_refill_step(self.volume, &mut refill).unwrap_or(false);
         self.sorted_refill = goes_on.then_some(refill);
+        true
+    }
+
+    /// Take the grave entries a sorted index's floor passed out of it, a few leaves a step, and say whether a step ran
+    pub fn step_grave_purge(&mut self) -> bool {
+        let state = &self.state;
+        if self.grave_purge.is_none() {
+            self.grave_purge = state.start_grave_purge(self.volume);
+        }
+        let Some(mut purge) = self.grave_purge else {
+            return false;
+        };
+        self.unit = Some((UnitKind::GravePurge, PURGE_STEP_LEAVES as u64));
+        let goes_on = state.grave_purge_step(self.volume, &mut purge);
+        self.grave_purge = goes_on.then_some(purge);
         true
     }
 

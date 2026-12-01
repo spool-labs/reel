@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use reel::index::sorted_keys::{Floors, KeyBatch, KeyEntry, MOST_LOOKED, ScanFrom, SortedKeys, Upserted};
+use reel::index::sorted_keys::{Floors, KeyBatch, KeyEntry, MOST_LOOKED, NO_FLOOR, PARTS, PURGE_GRAVES, ScanFrom, SortedKeys, Upserted};
 use reel::segment::segment_tail::SegmentNumber;
 use reel_core::units::{ByteCount, FileOffset, RowCount, WritePlace};
 
@@ -342,6 +342,99 @@ fn a_mark_passes_rows_its_index_took_before_it() {
         key += 1;
     }
     assert_eq!(index.add_floor(), WritePlace(9));
+}
+
+// a merge's dropped grave takes its key's entry out only when the entry is that grave: a value, a grave at another place and a
+// key of another width stay, and the grave count follows
+#[test]
+fn a_dropped_grave_takes_out_its_own_entry() {
+    let index = SortedKeys::new(16, RowCount(1_000)).expect("build index");
+    let (grave, value, newer) = ([1; 16], [2; 16], [3; 16]);
+    index.upsert(&grave, entry(10, true), Floors::at(WritePlace(0)));
+    index.upsert(&value, entry(11, false), Floors::at(WritePlace(0)));
+    index.upsert(&newer, entry(12, true), Floors::at(WritePlace(0)));
+    assert_eq!(index.grave_count(), RowCount(2));
+    assert!(!index.remove_grave(&value, WritePlace(11)), "a value went");
+    assert!(!index.remove_grave(&newer, WritePlace(9)), "a grave at another place went");
+    assert!(!index.remove_grave(&grave[..8], WritePlace(10)), "a short key went");
+    assert!(index.remove_grave(&grave, WritePlace(10)));
+    assert!(!index.remove_grave(&grave, WritePlace(10)), "the grave went twice");
+    assert_eq!(index.find(&grave), None);
+    assert!(index.find(&value).is_some() && index.find(&newer).is_some());
+    assert_eq!(index.grave_count(), RowCount(1));
+    assert_eq!(index.graves_removed(), 1);
+    assert_eq!(index.check(), Ok(()));
+}
+
+// a purge walk over every part takes out the graves under its floor and keeps the rest, values and newer graves, with the
+// lowest kept grave's place. Leaves it empties leave the tree, and nothing goes while a mark stands
+#[test]
+fn a_purge_walk_takes_out_the_graves_its_floor_passed() {
+    let keys = 6 * PURGE_GRAVES;
+    let index = SortedKeys::new(16, RowCount(keys)).expect("build index");
+    let floor = WritePlace(2 * keys);
+    // a run of keys holds only old graves, so its leaves empty
+    for key in 0..keys {
+        let (place, is_grave) = match key % 3 {
+            _ if key < keys / 3 => (key + 1, true),
+            0 => (key + 1, false),
+            1 => (key + 1, true),
+            _ => (floor.0 + key, true),
+        };
+        index.upsert(&ordered_key(key), entry(place, is_grave), Floors::at(WritePlace(0)));
+    }
+    let (live, old, new) = (
+        (keys / 3..keys).filter(|key| key % 3 == 0).count() as u64,
+        keys / 3 + (keys / 3..keys).filter(|key| key % 3 == 1).count() as u64,
+        (keys / 3..keys).filter(|key| key % 3 == 2).count() as u64,
+    );
+    assert_eq!(index.grave_count(), RowCount(old + new));
+    let pages = index.free_pages();
+    assert!(index.is_purge_due(|| floor));
+    let (mut removed, mut lowest_kept, mut steps) = (0, WritePlace(NO_FLOOR), 0);
+    for part in 0..PARTS {
+        let mut from = None;
+        loop {
+            let step = index.purge_step(part, from.as_ref(), floor);
+            assert!(step.leaves <= 4, "a step went through {} leaves", step.leaves);
+            removed += step.removed;
+            lowest_kept = lowest_kept.min(step.lowest_kept);
+            steps += 1;
+            if step.next.is_none() {
+                break;
+            }
+            from = step.next;
+        }
+    }
+    index.end_purge(lowest_kept);
+    assert_eq!(removed, old);
+    assert_eq!(index.grave_count(), RowCount(new));
+    assert_eq!(index.entry_count(), RowCount(live + new));
+    let first_new = (keys / 3..keys).find(|key| key % 3 == 2).expect("a newer grave");
+    assert_eq!(lowest_kept, WritePlace(floor.0 + first_new));
+    assert!(index.free_pages() > pages, "no emptied leaf gave its page back");
+    assert!(steps > PARTS, "{steps} steps");
+    for key in 0..keys {
+        let found = index.find(&ordered_key(key));
+        match key % 3 {
+            _ if key < keys / 3 => assert_eq!(found, None),
+            0 => assert!(found.is_some_and(|found| !found.is_grave)),
+            1 => assert_eq!(found, None),
+            _ => assert!(found.is_some_and(|found| found.is_grave)),
+        }
+    }
+    assert_eq!(index.graves_removed(), old);
+    assert_eq!(index.check(), Ok(()));
+    // the walk waits now for the floor to pass a grave it kept, or for the graves to grow
+    assert!(index.grave_count().0 >= PURGE_GRAVES, "too few graves left to test the wait");
+    assert!(!index.is_purge_due(|| floor));
+    assert!(!index.is_purge_due(|| lowest_kept));
+    assert!(index.is_purge_due(|| WritePlace(lowest_kept.0 + 1)));
+    // a mark stops a step
+    index.mark_from(reel::segment::segment_tail::SegmentNumber(3));
+    let step = index.purge_step(0, None, WritePlace(u64::MAX));
+    assert_eq!(step.removed, 0);
+    assert!(!index.is_purge_due(|| WritePlace(u64::MAX)));
 }
 
 // a drop gives every page back and marks the index from segment 0 with every entry counted past capacity, the parts read empty,

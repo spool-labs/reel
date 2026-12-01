@@ -452,6 +452,8 @@ impl<Backend: Io> EngineState<Backend> {
             report.sorted_columns.push(SortedReading {
                 column: ColumnId(id as u8),
                 used: index.map_or(RowCount(0), SortedKeys::entry_count),
+                graves: index.map_or(RowCount(0), SortedKeys::grave_count),
+                graves_removed: index.map_or(0, SortedKeys::graves_removed),
                 capacity: index.map_or(RowCount(0), SortedKeys::told_rows),
                 rows_past_capacity: index.map_or(RowCount(0), SortedKeys::past_capacity),
                 is_marked: index.is_some_and(|index| index.mark().is_some()),

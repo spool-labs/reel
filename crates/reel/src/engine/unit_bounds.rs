@@ -8,6 +8,7 @@ use crate::engine::rewrite_job::{COPY_STEP_BYTES, MERGE_BUFFER_BYTES, MERGE_STEP
 use crate::engine::seal_job::MOST_SEGMENT_BLOCKS;
 use crate::engine::volume::MOST_MERGE_OUTPUTS;
 use crate::index::complete_table::SWEEP_STEP_BUCKETS;
+use crate::index::sorted_keys::PURGE_STEP_LEAVES;
 use crate::segment::footer_writer::MOST_BLOCK_ROWS;
 use crate::segment::range_covers::MOST_RANGE_COVERS;
 use crate::segment::row_block::ROW_BLOCK_BYTES;
@@ -28,6 +29,7 @@ pub fn unit_bound(kind: UnitKind) -> Option<u64> {
         UnitKind::FilterLoad => Some(FILTER_STEP_BLOCKS as u64),
         UnitKind::SlotRefill => Some(REFILL_STEP_BLOCKS as u64),
         UnitKind::SlotSweep => Some(SWEEP_STEP_BUCKETS as u64),
+        UnitKind::GravePurge => Some(PURGE_STEP_LEAVES as u64),
         UnitKind::ParkedClear => Some(MOST_MERGE_SEGMENTS as u64),
         UnitKind::CoverApply | UnitKind::Pick => Some(1),
         UnitKind::SummaryCopy | UnitKind::SummarySave | UnitKind::Start => None,

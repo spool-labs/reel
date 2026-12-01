@@ -25,7 +25,7 @@ use crate::index::open_slots::OpenSlot;
 use crate::index::open_slots::MAX_OPEN_SLOTS;
 use crate::index::write_index::{EnterRun, SHARD_COUNT};
 use crate::engine::seal_job::SortedRun;
-use crate::index::sorted_keys::{Floors, HOLD_ROWS, KeyEntry, LeafAt, SortedKeys, planned_index_bytes};
+use crate::index::sorted_keys::{Floors, HOLD_ROWS, KeyEntry, LeafAt, NO_FLOOR, PARTS, PackedKey, SortedKeys, planned_index_bytes};
 use crate::index::key_hash::{KeyHash, hash_key};
 use crate::io::{DeviceReads, InPlace, Io, in_place};
 use crate::io::device_error::is_device_error;
@@ -59,6 +59,19 @@ pub struct Refill {
     pub drops: u64,
     /// The bytes the sorted index planned for its rows when the refill began. Its room grows to a quarter past them at most
     pub plan: usize,
+}
+
+/// A walk that takes the grave entries a sorted index's floor passed out of it, a few leaves a step, part by part
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GravePurge {
+    pub column: ColumnId,
+    pub part: usize,
+    /// The key the next step starts from in the part, or its first leaf
+    pub from: Option<PackedKey>,
+    /// The index's drops when the walk began, so a drop since ends it
+    pub drops: u64,
+    /// The lowest place of a grave the walk kept so far
+    pub lowest_kept: WritePlace,
 }
 
 /// The most room a sorted index refill grows to, a quarter past its plan for the leaves random inserts split
@@ -765,6 +778,62 @@ impl<Backend: Io> EngineState<Backend> {
             return Some(Refill { column: ColumnId(id as u8), mark, missed, segment, block: 0, drops, plan });
         }
         None
+    }
+
+    /// Read the lowest place an open row of a volume holds, or the next place with none. A grave entry under it has every older row
+    /// of its key sealed. The lowest only rises: a segment leaves the open list at its seal's switch, after its rows went in
+    pub fn open_floor(&self, volume: &Volume<Backend>) -> WritePlace {
+        let claims = hold(&volume.claims);
+        let next = WritePlace(self.places.last_given().0.saturating_add(1));
+        let open = claims.open.iter().filter(|segment| segment.row_count.0 > 0);
+        open.map(|segment| segment.lowest_place).min().unwrap_or(next).min(next)
+    }
+
+    /// Find a sorted index of a volume whose graves a purge walk could take out now, and start one at its first part
+    pub fn start_grave_purge(&self, index: usize) -> Option<GravePurge> {
+        let volume = &self.volumes[index];
+        for (id, sorted) in self.sorted.iter().enumerate() {
+            let (Some(sorted), Some(info)) = (sorted, self.columns[id]) else {
+                continue;
+            };
+            if info.volume.0 as usize != index || !sorted.is_purge_due(|| self.open_floor(volume)) {
+                continue;
+            }
+            let Some(drops) = sorted.drop_count() else {
+                continue;
+            };
+            return Some(GravePurge { column: ColumnId(id as u8), part: 0, from: None, drops, lowest_kept: WritePlace(NO_FLOOR) });
+        }
+        None
+    }
+
+    /// Take one step of a purge walk, and say whether it goes on. A mark or a drop ends the walk with nothing noted. A seal that
+    /// marks the index after the floor read here takes an add floor at or above it, so an older row of a grave this step takes out
+    /// sits under that floor, where no get, install or refill takes it
+    pub fn grave_purge_step(&self, index: usize, purge: &mut GravePurge) -> bool {
+        let Some(sorted) = self.sorted_index(purge.column) else {
+            return false;
+        };
+        if sorted.mark().is_some() || sorted.is_dropped() || sorted.drops_seen() != purge.drops {
+            return false;
+        }
+        let floor = self.open_floor(&self.volumes[index]);
+        let step = sorted.purge_step(purge.part, purge.from.as_ref(), floor);
+        if sorted.mark().is_some() || sorted.drops_seen() != purge.drops {
+            return false;
+        }
+        purge.lowest_kept = purge.lowest_kept.min(step.lowest_kept);
+        if step.next.is_some() {
+            purge.from = step.next;
+            return true;
+        }
+        purge.part += 1;
+        purge.from = None;
+        if purge.part < PARTS {
+            return true;
+        }
+        sorted.end_purge(purge.lowest_kept);
+        false
     }
 
     /// Give a few row blocks of a dropped sorted index's refill their entries, and clear the mark once no segment past it is left.

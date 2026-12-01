@@ -346,7 +346,8 @@ impl RowQueue {
         }
     }
 
-    /// Start a new segment in the same buffer
+    /// Start a new segment in the same buffer. The writing turn stays with its holder: a putter that waited for a kept window can
+    /// hold the turn of a freed slot with nothing pinned, and it gives the turn back itself
     pub fn reset(&mut self, rows_end: FileOffset, synced_through: FileOffset) {
         #[cfg(feature = "test-hooks")]
         if self.is_writing {
@@ -356,7 +357,6 @@ impl RowQueue {
         self.rows_end = rows_end;
         self.synced_through = synced_through;
         self.marked_end = FileOffset(0);
-        self.is_writing = false;
         self.reserved = 0;
         self.window_room = 0;
         self.has_kept_window = false;

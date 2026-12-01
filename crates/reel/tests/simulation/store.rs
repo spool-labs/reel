@@ -992,6 +992,61 @@ fn window_race() {
     store.close().expect("close");
 }
 
+// a putter that waits for a kept window takes its slot's writing turn with nothing pinned. One that stalls through its segment's
+// seal takes the turn of a free slot, and the next segment made in that slot leaves the turn with it, so no sender shares the slot.
+// wait_for_kept_window takes the turn with try_writing_turn and sends with send_kept_in_turn, and the stall sits between the two
+#[test]
+fn a_new_segment_leaves_a_held_turn_with_its_holder() {
+    let io = SimulatedIo::new(Seed(112));
+    let store = open(&io);
+    store.put(COLUMN, b"first", b"value").expect("put");
+    let volume = &store.state.volumes[0];
+    let slot = hold(&volume.claims).open[0].slot;
+    let index = slot.0 as usize;
+
+    // the segment seals, and the waiter's look comes once the seal has freed the slot
+    store.seal_now();
+    let mut is_free = false;
+    for _step in 0..SETTLE_STEPS {
+        if hold(&store.state.free_slots).last() == Some(&slot) {
+            is_free = true;
+            break;
+        }
+        if io.step_any().is_none() {
+            io.advance_clock(SETTLE_TICK);
+        }
+    }
+    assert!(is_free, "the seal never freed the slot");
+    assert!(store.state.try_writing_turn(slot), "the turn of a free slot was out");
+
+    // the next segment made takes the freed slot
+    {
+        let mut claims = hold(&volume.claims);
+        if let Some(spare) = claims.prepared.take() {
+            volume.open_slot(spare.slot);
+            claims.open.push(spare);
+        }
+        claims.wants_prepared = true;
+    }
+    let resets_before = reel::engine::open_segment::RESETS_UNDER_TURN.load(Ordering::Acquire);
+    store.state.prepare_segments();
+    let made = hold(&volume.claims).prepared.as_ref().map(|segment| segment.slot);
+    assert_eq!(made, Some(slot), "the freed slot took no new segment");
+    let resets = reel::engine::open_segment::RESETS_UNDER_TURN.load(Ordering::Acquire) - resets_before;
+
+    let is_shared = store.state.try_writing_turn(slot);
+    assert!(!is_shared, "a sender took the turn the waiter holds, after {resets} resets under it");
+    store.state.send_kept_in_turn(index).expect("send");
+    assert!(store.state.try_writing_turn(slot), "the waiter gave no turn back");
+    hold(&store.state.queues[index]).is_writing = false;
+
+    store.put(COLUMN, b"second", b"value").expect("put");
+    settle(&io);
+    assert_eq!(read(&store, b"first"), Some(b"value".to_vec()));
+    assert_eq!(read(&store, b"second"), Some(b"value".to_vec()));
+    store.close().expect("close");
+}
+
 // a writer behind a long sync pauses with nothing held, and sends the kept window once the turn frees
 #[test]
 fn window_pauses() {

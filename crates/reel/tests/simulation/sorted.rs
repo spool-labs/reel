@@ -62,8 +62,6 @@ const LATE_KEYS: u64 = 100_000;
 // keys deleted before a mark whose graves drop at their seal
 const DROPPED_KEYS: u64 = 64;
 const FILL_STEP: u64 = 16;
-// live keys sealed beside the dropped graves
-const MIXED_KEYS: u64 = 200;
 // keys a merge sim deletes most of, too few graves for a purge walk
 const MERGED_GRAVE_KEYS: u64 = 3_000;
 // keys a purge walk sim deletes most of
@@ -799,12 +797,9 @@ fn graves_stay_while_a_mark_stands() {
     store.close().expect("close");
 }
 
-type GraveCue = Option<reel::engine::cue::Cue<SimulatedIo>>;
-
 // put each of a run of keys alone in a segment, then delete them all so every grave drops at its seal and no key keeps an entry,
-// then fill a few keys a seal until the index marks a segment above the graves. A cue taken between the values and the graves
-// comes back when asked
-fn graves_dropped_under_a_mark(store: &Store, io: &SimulatedIo, is_cued: bool) -> (Vec<Vec<u8>>, Vec<SegmentNumber>, SegmentNumber, GraveCue) {
+// then fill a few keys a seal until the index marks a segment above the graves
+fn graves_dropped_under_a_mark(store: &Store, io: &SimulatedIo) -> (Vec<Vec<u8>>, Vec<SegmentNumber>) {
     let volume = &store.state.volumes[0];
     let index = || store.state.sorted_index(COLUMN).expect("an index");
     let deleted: Vec<Vec<u8>> = (0..DROPPED_KEYS).map(|number| one_part_key(u64::MAX - number)).collect();
@@ -814,15 +809,8 @@ fn graves_dropped_under_a_mark(store: &Store, io: &SimulatedIo, is_cued: bool) -
         seal_all(store, io);
         value_segments.push(entry(store, name).expect("an entry").segment);
     }
-    let cue = is_cued.then(|| store.cue().expect("cue"));
     for name in &deleted {
         store.delete(COLUMN, name).expect("delete");
-    }
-    // live rows beside the graves keep their segment from reading as grave-heavy, so merges take the dead value segments first
-    if is_cued {
-        for number in 0..MIXED_KEYS {
-            store.put(COLUMN, &one_part_key(u64::MAX / 2 + number), b"live").expect("put");
-        }
     }
     let grave_segment = hold(&volume.claims).open.iter().find(|open| open.row_count.0 > 0).map(|open| open.number).expect("the grave's segment");
     seal_all(store, io);
@@ -839,7 +827,7 @@ fn graves_dropped_under_a_mark(store: &Store, io: &SimulatedIo, is_cued: bool) -
     let mark = index().mark();
     assert!(mark.is_some_and(|mark| mark > grave_segment), "the mark {mark:?} stands above the grave {grave_segment:?}");
     assert!(deleted.iter().all(|name| read(store, name).is_none()));
-    (deleted, value_segments, grave_segment, cue)
+    (deleted, value_segments)
 }
 
 // a key whose grave dropped at its seal has no entry while its older value stays on disk. Once a mark stands above the grave, an
@@ -853,7 +841,7 @@ fn a_dropped_grave_stays_deleted_under_a_mark() {
     let volume = &store.state.volumes[0];
     volume.holds.compaction.store(true, Ordering::Release);
     let index = || store.state.sorted_index(COLUMN).expect("an index");
-    let (deleted, value_segments, _grave_segment, _cue) = graves_dropped_under_a_mark(&store, &io, false);
+    let (deleted, value_segments) = graves_dropped_under_a_mark(&store, &io);
     let mark = index().mark();
     let (mut offered, mut back) = (0, 0);
     for (name, segment) in deleted.iter().zip(&value_segments) {
@@ -873,40 +861,70 @@ fn a_dropped_grave_stays_deleted_under_a_mark() {
     store.close().expect("close");
 }
 
-// the same deleted keys with a cue held between their values and their graves: merges keep the old values for the cue and list
-// them in outputs, and every key stays deleted at the tip while the cue still reads the old values
-#[test]
-fn a_dropped_grave_stays_deleted_through_merges_under_a_mark() {
-    let io = SimulatedIo::new(Seed(92));
+// K's old value sits in a segment with a dead row of another key, so a merge of that segment alone has a row
+// to drop and runs. K's grave seals in a later segment and drops there, a mark then stands above both, and the merge lists K's old
+// value in an output numbered above the mark. The index passes the row, and a get at the tip walks the footers from the mark on
+fn old_value_in_an_output_past_the_mark(seed: u64, is_cued: bool) {
+    let io = SimulatedIo::new(Seed(seed));
     let store = open(&io, SMALL_CAPACITY);
     let volume = &store.state.volumes[0];
     volume.holds.compaction.store(true, Ordering::Release);
     let index = || store.state.sorted_index(COLUMN).expect("an index");
-    let (deleted, value_segments, grave_segment, cue) = graves_dropped_under_a_mark(&store, &io, true);
-    let cue = cue.expect("a cue");
-    let mark = index().mark();
-    // the store's own jobs merge from here, and every round checks the deleted keys at the tip
-    volume.holds.compaction.store(false, Ordering::Release);
-    let (mut rounds, mut back) = (0, 0);
-    let is_merged = |segment: &SegmentNumber| volume.table.pin(*segment).is_none();
-    while rounds < MOST_MERGE_ROUNDS && !value_segments.iter().all(is_merged) {
-        io.advance_clock(LOOK_APART);
-        settle(&io);
-        rounds += 1;
-        back = back.max(deleted.iter().filter(|name| read(&store, name).is_some()).count());
+    let (name, twice) = (one_part_key(u64::MAX), one_part_key(u64::MAX - 1));
+    store.put(COLUMN, &name, b"old").expect("put");
+    store.put(COLUMN, &twice, b"first").expect("put");
+    store.put(COLUMN, &twice, b"second").expect("put");
+    seal_all(&store, &io);
+    let older = entry(&store, &name).expect("an entry").segment;
+    let cue = is_cued.then(|| store.cue().expect("cue"));
+    store.delete(COLUMN, &name).expect("delete");
+    let grave_segment = hold(&volume.claims).open.iter().find(|open| open.row_count.0 > 0).map(|open| open.number).expect("the grave's segment");
+    seal_all(&store, &io);
+    assert_eq!(entry(&store, &name), None, "the grave kept an entry at its seal");
+    let mut filled = 0;
+    while index().mark().is_none() {
+        for number in filled..filled + FILL_STEP {
+            store.put(COLUMN, &one_part_key(number), b"filler").expect("put");
+        }
+        filled += FILL_STEP;
+        seal_all(&store, &io);
     }
-    let merged = value_segments.iter().filter(|segment| is_merged(segment)).count();
-    eprintln!("{rounds} rounds: {merged} of {DROPPED_KEYS} value segments merged, the graves' merged {}, mark {mark:?} then {:?}", is_merged(&grave_segment), index().mark());
-    let mut value = Vec::new();
-    for name in &deleted {
-        assert!(cue.get(COLUMN, name, &mut value).expect("get"), "the cue lost an old value");
-        assert_eq!(value, b"old");
+    let mark = index().mark().expect("a mark");
+    assert!(mark > grave_segment, "the mark {mark:?} stands above the grave {grave_segment:?}");
+    assert_eq!(read(&store, &name), None);
+    let before: Vec<SegmentNumber> = hold(&volume.summary).rows().map(|row| row.facts.segment).collect();
+    let mut job = CompactJob::new(Arc::clone(&store.state), 0);
+    job.rewrite.forced = Some(older);
+    // with no cue the merge goes by its own rows, as one does whose dead counts a crash took
+    job.rewrite.is_blind_outside = !is_cued;
+    assert!(job.rewrite.start(), "the merge never started");
+    while job.rewrite.is_running() {
+        job.rewrite.step();
     }
-    // a merged value segment whose old value the cue still reads put that value in an output
-    assert!(merged > 0, "no merge took a value segment");
-    assert_eq!(back, 0, "deleted keys read back after merges carried their old values for the cue");
+    assert!(!volume.table.holds(older), "the merge never installed");
+    assert!(volume.table.holds(grave_segment), "the grave's segment merged too");
+    let outputs: Vec<SegmentNumber> = hold(&volume.summary).rows().map(|row| row.facts.segment).filter(|number| !before.contains(number)).collect();
+    eprintln!("cued {is_cued}: mark {mark:?} then {:?}, add floor {:?}, outputs {outputs:?}, entry {:?}", index().mark(), index().add_floor(), entry(&store, &name));
+    assert!(outputs.iter().any(|number| *number >= mark), "no output past the mark");
+    if let Some(cue) = &cue {
+        let mut value = Vec::new();
+        assert!(cue.get(COLUMN, &name, &mut value).expect("get"), "the cue lost the old value");
+    }
+    assert_eq!(read(&store, &twice).as_deref(), Some(&b"second"[..]));
+    assert_eq!(entry(&store, &name), None, "the marked index took the old value");
+    assert_eq!(read(&store, &name), None, "a deleted key read back from a merge output past the mark");
     drop(cue);
     store.close().expect("close");
+}
+
+#[test]
+fn a_cue_kept_value_in_an_output_past_the_mark_stays_deleted() {
+    old_value_in_an_output_past_the_mark(93, true);
+}
+
+#[test]
+fn a_blind_merge_output_past_the_mark_stays_deleted() {
+    old_value_in_an_output_past_the_mark(94, false);
 }
 
 // delete most of the keys of a store while a marked row older than every grave stays open, so the graves seal as entries, and

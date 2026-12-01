@@ -675,13 +675,16 @@ impl SortedKeys {
             return false;
         }
         if self.past_capacity.load(Memory::Acquire) != missed.0 {
-            self.add_floor.fetch_min(0, Memory::AcqRel);
+            // every row missed since the mark sits at or above its floor, so the floor stands with the mark
             self.mark.fetch_min(mark.0, Memory::AcqRel);
             return false;
         }
         self.past_capacity.fetch_sub(missed.0, Memory::AcqRel);
-        // a mark set from here on takes a floor of its own, and one set since the clear began keeps none and passes nothing
         self.add_floor.store(NO_FLOOR, Memory::Release);
+        // a row missed since the count check set a mark of its own, and the reset may have taken its floor: that mark passes nothing
+        if self.mark.load(Memory::Acquire) != NO_MARK {
+            self.add_floor.fetch_min(0, Memory::AcqRel);
+        }
         true
     }
 
@@ -834,11 +837,18 @@ impl SortedKeys {
         self.filled[part].store(tree.entries, Memory::Release);
         drop(tree);
         if upserted == Upserted::NoRoom {
-            self.add_floor.fetch_min(floors.offered.0, Memory::AcqRel);
-            self.past_capacity.fetch_add(1, Memory::AcqRel);
-            self.mark.fetch_min(entry.segment.0, Memory::AcqRel);
+            self.note_no_room(entry.segment, floors.offered);
         }
         upserted
+    }
+
+    /// Count a row that found no room and mark its segment. The floor goes before the mark, so a reader that sees the mark sees a
+    /// floor, and again after it: a clear that reset the floor between the two leaves the mark this row set its floor
+    fn note_no_room(&self, segment: SegmentNumber, offered: WritePlace) {
+        self.add_floor.fetch_min(offered.0, Memory::AcqRel);
+        self.past_capacity.fetch_add(1, Memory::AcqRel);
+        self.mark.fetch_min(segment.0, Memory::AcqRel);
+        self.add_floor.fetch_min(offered.0, Memory::AcqRel);
     }
 
     /// Give sealed rows in ascending key order their entries, taking each part's lock once for the rows in it. The rows bound
@@ -860,9 +870,7 @@ impl SortedKeys {
                 let key = PackedKey::new(&keys[at * self.width..(at + 1) * self.width]);
                 let upserted = self.upsert_in(&mut tree, &key, entries[at], floors);
                 if upserted == Upserted::NoRoom {
-                    self.add_floor.fetch_min(floors.offered.0, Memory::AcqRel);
-                    self.past_capacity.fetch_add(1, Memory::AcqRel);
-                    self.mark.fetch_min(entries[at].segment.0, Memory::AcqRel);
+                    self.note_no_room(entries[at].segment, floors.offered);
                 }
                 done(at, upserted);
                 at += 1;

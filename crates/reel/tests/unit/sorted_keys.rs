@@ -696,3 +696,98 @@ fn a_refill_grows_its_room_to_a_quarter_past_its_plan() {
     assert_eq!(refill_growth(plan, plan, plan / 16), None);
     assert_eq!(refill_growth(plan, plan, plan / 16 - 1), Some(plan + plan / 8));
 }
+
+// a seal's row finds no room while a refill's clear sits between its count check and its floor reset. The
+// clear goes through, the row's mark stands, and the reset wipes the floor the row's call kept. The next seal's missed row then
+// sets a floor above the first row, and a refill passes that row though its key never had an entry
+#[test]
+fn a_clear_keeps_the_floor_of_a_row_missed_beside_it() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const ROUNDS: u64 = 3_000_000;
+    let index = SortedKeys::new(16, RowCount(1)).expect("build index");
+    let key_of = |key: u64, low: u8| {
+        let mut bytes = [0; 16];
+        bytes[0] = 0x42;
+        bytes[1..9].copy_from_slice(&key.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+        bytes[15] = low;
+        bytes
+    };
+    let quiet = Floors::at(WritePlace(0));
+    let mut filled = 0;
+    loop {
+        let mut row = entry(1_000 + filled, false);
+        row.segment = SegmentNumber(7);
+        if index.upsert(&key_of(filled, 0), row, quiet) == Upserted::NoRoom {
+            break;
+        }
+        filled += 1;
+    }
+    // three keys beside the one that found no room fall in its full leaf, so each finds none either
+    let (first, second, third) = (key_of(filled, 1), key_of(filled, 2), key_of(filled, 3));
+    let base_of = |round: u64| 10_000_000 + round * 1_000;
+    let segment_of = |round: u64| SegmentNumber(100 + round);
+    let row_at = |place: u64, round: u64| {
+        let mut row = entry(place, false);
+        row.segment = segment_of(round);
+        row
+    };
+    let seal_of = |round: u64| Floors { offered: WritePlace(base_of(round)), ..Floors::at(WritePlace(0)) };
+    let (go, done, stop) = (AtomicU64::new(0), AtomicU64::new(0), AtomicBool::new(false));
+    let mut hit = None;
+    let (mut put_back, mut cleared_first) = (0u64, 0u64);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut last = 0;
+            loop {
+                let turn = go.load(Ordering::Acquire);
+                if turn == last {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                }
+                last = turn;
+                let round = turn - 1;
+                // the seal's second missed row, under the same floors as its first
+                let upserted = index.upsert(&second, row_at(base_of(round) + 6, round), seal_of(round));
+                assert_eq!(upserted, Upserted::NoRoom);
+                done.store(turn, Ordering::Release);
+            }
+        });
+        for round in 0..ROUNDS {
+            if let Some(mark) = index.mark() {
+                assert!(index.clear_mark(mark, index.past_capacity()), "the reset clear failed");
+            }
+            assert_eq!(index.upsert(&first, row_at(base_of(round) + 5, round), seal_of(round)), Upserted::NoRoom);
+            assert_eq!((index.mark(), index.add_floor()), (Some(segment_of(round)), WritePlace(base_of(round))));
+            go.store(round + 1, Ordering::Release);
+            for _spin in 0..round % 512 {
+                std::hint::spin_loop();
+            }
+            // the refill that began before the seal ends: it counted one missed row
+            let is_cleared = index.clear_mark(segment_of(round), RowCount(1));
+            while done.load(Ordering::Acquire) != round + 1 {
+                std::hint::spin_loop();
+            }
+            put_back += u64::from(!is_cleared);
+            cleared_first += u64::from(is_cleared && index.mark().is_none());
+            if index.mark().is_none() {
+                continue;
+            }
+            // the next seal's missed row, with every open place above the rows before it
+            let later = Floors { offered: WritePlace(base_of(round) + 100), ..Floors::at(WritePlace(0)) };
+            assert_eq!(index.upsert(&third, row_at(base_of(round) + 105, round), later), Upserted::NoRoom);
+            // a refill offers the row the seal missed
+            let floor = index.add_floor();
+            let refill = Floors { adds: floor, offered: floor, ..Floors::at(WritePlace(0)) };
+            if index.upsert(&second, row_at(base_of(round) + 6, round), refill) == Upserted::Passed {
+                hit = Some((round, is_cleared, floor, base_of(round) + 6));
+                break;
+            }
+        }
+        stop.store(true, Ordering::Release);
+    });
+    eprintln!("{put_back} clears put back, {cleared_first} cleared with no mark after");
+    assert_eq!(hit, None, "a refill passed a row that found no room under the standing mark: (round, cleared, add floor, row place)");
+}

@@ -289,6 +289,10 @@ impl<Backend: Io> EngineState<Backend> {
         // a merge output past the mark can carry a row the index took before its mark. With no entry for its key, a grave or a
         // cover took that entry, so the row doesn't answer. The floor reads after the mark, so a drop since gives 0 here
         let floor = index.add_floor();
+        // a clear during the walk can leave a floor from a later mark, which a find from before it doesn't match
+        if index.clears_seen() != clears {
+            return Ok((self.search_footers(device, volume, read).await?, LeafAt::NONE));
+        }
         let marked = marked.filter(|row| found.is_some() || row.row.place >= floor);
         // a held-value read checks the row the spot names, so a footer row newer than the entry reads its record
         Ok((newest_sealed(found, marked), leaf))

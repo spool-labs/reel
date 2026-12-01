@@ -1115,6 +1115,88 @@ fn a_shrunk_index_packs_and_gives_its_pages_back() {
     }
 }
 
+// the walk on a deep tree beside writers. Every key sits in one part, so the part's tree has three levels,
+// and the walk merges leaves, moves them and moves inner pages while puts, deletes and seals go on between its steps. Gets, a
+// scan and a cue taken before the deletes read as the model says, and the index checks
+#[test]
+fn a_walk_packs_a_deep_tree_beside_writers() {
+    const DEEP_KEYS: u64 = 60_000;
+    const SEAL_EVERY: u64 = 8_192;
+    const WRITE_EVERY: u64 = 8;
+    let io = SimulatedIo::new(Seed(97));
+    let store = open(&io, CAPACITY);
+    let volume = &store.state.volumes[0];
+    volume.holds.compaction.store(true, Ordering::Release);
+    let index = || store.state.sorted_index(COLUMN).expect("an index");
+    let used = || u64::from(index().page_count() - index().free_pages());
+    let mut model = Model::new();
+    let written: Vec<Vec<u8>> = (0..DEEP_KEYS).map(one_part_key).collect();
+    for (number, name) in written.iter().enumerate() {
+        store.put(COLUMN, name, b"value").expect("put");
+        model.insert(name.clone(), b"value".to_vec());
+        if number as u64 % SEAL_EVERY == SEAL_EVERY - 1 {
+            seal_all(&store, &io);
+        }
+    }
+    seal_all(&store, &io);
+    assert_eq!(index().mark(), None, "the index marked during the load");
+    assert!(index().deepest() >= 3, "the tree has {} levels", index().deepest());
+    let cue = store.cue().expect("cue");
+    let cued = model.clone();
+    for (number, name) in written.iter().enumerate().filter(|(number, _name)| number % 8 != 0) {
+        store.delete(COLUMN, name).expect("delete");
+        model.remove(name);
+        if number as u64 % SEAL_EVERY == SEAL_EVERY - 1 {
+            seal_all(&store, &io);
+        }
+    }
+    seal_all(&store, &io);
+    let loaded = used();
+    let mut job = CompactJob::new(Arc::clone(&store.state), 0);
+    let (mut steps, mut late) = (0u64, 0u64);
+    let late_key = |number: u64| one_part_key(DEEP_KEYS + number);
+    while job.step_grave_purge() {
+        steps += 1;
+        assert!(steps < MOST_PURGE_STEPS, "the walk never ended");
+        if steps % WRITE_EVERY != 0 {
+            continue;
+        }
+        // new keys all through the part, a rewrite of a live key and a delete of another, sealed into the tree the walk is on
+        for _put in 0..4 {
+            store.put(COLUMN, &late_key(late), b"late").expect("put");
+            model.insert(late_key(late), b"late".to_vec());
+            late += 1;
+        }
+        let live = &written[(steps as usize * 8) % written.len()];
+        store.put(COLUMN, live, b"again").expect("put");
+        model.insert(live.clone(), b"again".to_vec());
+        let gone = &written[(steps as usize * 8 * 7) % written.len()];
+        store.delete(COLUMN, gone).expect("delete");
+        model.remove(gone);
+        seal_all(&store, &io);
+        for probe in [live, gone, &written[(steps as usize * 13) % written.len()]] {
+            assert_eq!(read(&store, probe).as_ref(), model.get(probe), "step {steps}");
+        }
+        assert_eq!(read(&store, &late_key(late - 1)).as_deref(), Some(&b"late"[..]), "step {steps}");
+    }
+    eprintln!("{steps} steps beside {late} late keys: {loaded} pages in use before, {} after, {} levels, {} entries for {} live keys", used(), index().deepest(), index().entry_count().0, model.len());
+    assert!(steps > 0, "no walk ran");
+    assert!(late > 0, "no writer ran beside the walk");
+    assert!(used() * 2 < loaded, "the walk left {} of {loaded} pages in use", used());
+    assert_eq!(index().check(), Ok(()));
+    let all: Vec<Vec<u8>> = written.iter().cloned().chain((0..late).map(late_key)).collect();
+    check(&store, &model, &all);
+    let found = rows(store.iter_from(COLUMN, b"", Direction::Ascending).expect("scan"));
+    assert_eq!(found, model.iter().map(|(name, value)| (name.clone(), value.clone())).collect::<Vec<_>>());
+    let mut value = Vec::new();
+    for name in written.iter().step_by(13) {
+        let is_found = cue.get(COLUMN, name, &mut value).expect("get");
+        assert_eq!(is_found.then(|| value.clone()).as_ref(), cued.get(name), "the cue read {name:?} wrong");
+    }
+    drop(cue);
+    store.close().expect("close");
+}
+
 // merges move each kept row's entry to the listed output before the inputs go: mid-copy and after, every get answers from the
 // index with no footer ask, a deleted key's grave among them
 #[test]

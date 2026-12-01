@@ -21,6 +21,13 @@ each segment's block index, the buffers every thread reads and writes through, a
 part from the budget and writes every page before open returns, so once the store is open, gets, puts and scans allocate
 nothing. A budget too small for what the columns declare is refused at open with the least budget that would do.
 
+The store can also grow past its budget with no restart. `max_memory` caps it, and `set_memory_target` moves the store's target
+anywhere between the least budget and that cap. Every table stays sized from the budget, so a raised target gives its room to
+the caches and the sorted indexes. A pool that sits quiet for 30 seconds gives its spare pages back, and the store lowers its
+target on its own when the host or its control group runs short of memory. Reel's own jobs write the pages back in when
+they're needed again, so a caller never touches a cold page. After a quiet spell, a write, or more reads at once than the
+spell had, may wait once for a job to bring the buffers back.
+
 A store under 1 GiB holds fewer live scans, read slots and buffers, down to 4 scans at the least budget, and a fifth scan
 fails with `ScansFull`. A caller that scans from several threads on a small budget bounds its own scans.
 
@@ -86,12 +93,16 @@ over and over. The waste then spreads across segments that stay mostly alive, so
 A sorted index takes keys of one fixed width, and a column has one index kind, sorted or complete. A sorted index is sized at
 each open from its column's rows on disk, dead rows among them: twice them with a share of the headroom past them, out of the
 block, spot and record caches, which keep a quarter of their room. The store keeps a quarter of what the indexes may take as
-headroom, shared evenly among them and at most 256 MiB each. A store that takes its first rows in one open sizes the index
-from the rows its column declares, so a column that grows past them in that open marks its index until the next open.
-A complete table holds the `least_rows` its column gives it. Rows past an index's room mark it, and from then on gets and
-scans of that column read the footers until the store is opened again with room for them. The maintenance report shows each
-index's rows, room and mark, and the bytes a sorted index asked for and got, so an index about to fill shows before it does
-and a budget too small for it shows why. A count of the keys under a prefix reads
+headroom, shared evenly among them and at most 256 MiB each. An index that fills past what open gave it takes more room while
+the store runs, by the rule a reopen would use: first the share other indexes haven't used, then room off the caches, down
+to the floor they keep.
+A complete table holds the `least_rows` its column gives it. Rows past an index's room mark it, and gets and scans of that
+column read the footers for them. Once the index has room again, a refill on reel's planner thread brings it back 16 blocks
+at a time and clears the mark, with no reopen. A complete table takes no more room while the store runs, so one with more
+live keys than its `least_rows` stays marked until it is opened with more. When the host runs short of memory and sealing
+early hasn't freed enough, the store drops its largest sorted index whole, and a refill brings it back the same way once
+there's room. The maintenance report shows each index's rows, room and mark, and the bytes a sorted index asked for and got,
+so an index about to fill shows before it does and a budget too small for it shows why. A count of the keys under a prefix reads
 the segments, with or without a sorted index. A damaged segment that held range deletes stays damaged until someone clears
 it, since reel can't tell what those deletes hid once their footer is gone.
 

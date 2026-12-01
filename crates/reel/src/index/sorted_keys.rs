@@ -711,6 +711,11 @@ impl SortedKeys {
         self.values.free_pages().saturating_sub(before)
     }
 
+    /// Check a part holds no entry, by its count beside the lock
+    pub fn is_part_empty(&self, part: usize) -> bool {
+        self.filled[part].load(Memory::Acquire) == 0
+    }
+
     /// Let go of the held values of a run of leaves of one part, from a key on, whose chains reach a value page at or past a line,
     /// and return the key the next run starts from, or nothing once the part is done. Reads of those keys hold them again in the
     /// lowest free pages, so the extents past the line empty for the give-back

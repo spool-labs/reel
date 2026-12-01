@@ -728,7 +728,7 @@ impl PoolRoom {
     /// return the bytes given back. A pool whose use never rose over the decay gives back down to its use and one extent and reads
     /// as trimmed, and one with no page in use gives its lowest extent back too, its first page after that waiting for the job's
     /// step as any page past a full room does. A pool whose use rose gives back only past two steps over its peak, down to one
-    /// step over it, and stays untrimmed, so a slow rise keeps a step free and no step goes and comes back every decay. A give-back
+    /// step and an extent over it, and stays untrimmed, so a step stays free and no step goes and comes back every decay. A give-back
     /// that found no empty extent past what it meant to keep notes the room pinned there
     pub fn release_idle(&self, now: u64) -> usize {
         let Some(pages) = &self.pages else {
@@ -770,7 +770,9 @@ impl PoolRoom {
             if committed <= peak + 2 * step {
                 return 0;
             }
-            return self.release_pinned(pages, peak + step);
+            // an extent past the step, since a give-back ends at an extent's edge at or under what it keeps: a step stays free
+            // past the peak, and the job grows nothing back until use rises again
+            return self.release_pinned(pages, peak + step + self.extent);
         }
         let given = if is_emptied { self.release_all_empty(pages) } else { self.release_pinned(pages, keep) };
         if self.committed() < committed {
@@ -1421,7 +1423,8 @@ mod tests {
         assert_eq!(room.release_idle(1), 0);
         room.note_used(33 * page);
         assert!(room.release_idle(1 + DECAY_NANOS) > 0, "a room two steps past its peak gave nothing back");
-        assert!(room.committed() > 33 * page && room.committed() <= 33 * page + step, "a risen room kept {} B for a peak of {} B", room.committed(), 33 * page);
+        assert!(room.committed() >= 33 * page + step && room.committed() <= 33 * page + step + room.extent(), "a risen room kept {} B for a peak of {} B", room.committed(), 33 * page);
+        assert_eq!(room.next_step(33 * page), None, "a risen room wants a step back at once");
         // a decay with no rise trims it to its use and an extent
         room.note_used(32 * page);
         assert_eq!(room.release_idle(2 + DECAY_NANOS), 0, "a room gave back before it decayed");
@@ -1437,6 +1440,39 @@ mod tests {
         // past the burst the room grows by its free room again
         assert_eq!(room.next_step(32 * page + 1), None);
         assert_eq!(room.next_step(room.committed() - step + 1), Some(room.committed() + step));
+    }
+
+    // use falls an extent a decay, with one page taken and given inside each window so the window reads as risen. Each give-back
+    // keeps a step free past the peak, so the job grows nothing back while use only falls
+    #[test]
+    fn a_falling_room_gives_back_and_grows_nothing_back() {
+        let page = page_bytes();
+        let room = PoolRoom::reserve_paged(ByteCount(256 * page as u64), ByteCount(256 * page as u64), page).expect("reserve");
+        let (step, extent) = (room.step(), room.extent());
+        assert!(step >= 4 * extent, "a step of {step} leaves no room between it and an extent");
+        let per_extent = extent / page;
+        let mut taken: Vec<u32> = (0..150).map(|_page| room.take_page().expect("take")).collect();
+        let (mut now, mut grown, mut given, mut grows) = (1, 0, 0, 0);
+        for _window in 0..24 {
+            for _page in 0..per_extent {
+                room.give_page(taken.pop().expect("a page"));
+            }
+            given += room.release_idle(now);
+            taken.push(room.take_page().expect("take"));
+            now += DECAY_NANOS / 2;
+            given += room.release_idle(now);
+            room.give_page(taken.pop().expect("a page"));
+            now += DECAY_NANOS / 2 + 1;
+            given += room.release_idle(now);
+            let before = room.committed();
+            let _grew = room.grow_step(&mut u64::MAX.clone()).expect("grow");
+            grown += room.committed() - before;
+            grows += usize::from(room.committed() > before);
+            now += 1;
+        }
+        eprintln!("24 windows: {given} B given back, {grown} B grown back in {grows} grows, {} B committed for {} B in use, step {step}, extent {extent}", room.committed(), room.used());
+        assert!(given > 0, "the falling room gave nothing back");
+        assert_eq!(grown, 0, "the room grew {grown} B back in {grows} grows while its use only fell");
     }
 
     // a room two steps short and a room one step short, with room for two steps: each gets its first step before either gets a

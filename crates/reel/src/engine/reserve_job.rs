@@ -420,13 +420,22 @@ impl<Backend: Io> ReserveJob<Backend> {
         let Some(mut at) = *sweep else {
             return;
         };
-        for _run in 0..VALUE_SWEEP_RUNS {
+        let mut runs = 0;
+        while runs < VALUE_SWEEP_RUNS {
             let index = state.sorted.iter().flatten().nth(at.index);
             let Some(index) = index.filter(|_index| room.used() <= at.line as usize * VALUE_PAGE_BYTES) else {
+                // a window that ended during the sweep noted the room pinned at a line this sweep already went past
+                let _pinned = room.take_pinned();
                 *sweep = None;
                 return;
             };
-            at.from = index.drop_values_past(at.part, at.from.as_ref(), at.line);
+            // a part with no tree costs no run, so a sweep over many empty parts reaches the indexes that hold values
+            if index.is_part_empty(at.part) {
+                at.from = None;
+            } else {
+                at.from = index.drop_values_past(at.part, at.from.as_ref(), at.line);
+                runs += 1;
+            }
             if at.from.is_none() {
                 at.part += 1;
                 if at.part == PARTS {

@@ -851,3 +851,52 @@ fn a_clear_keeps_the_floor_of_a_row_missed_beside_it() {
     eprintln!("{put_back} clears put back, {cleared_first} cleared with no mark after");
     assert_eq!(hit, None, "a refill passed a row that found no room under the standing mark: (round, cleared, add floor, row place)");
 }
+
+// every key in one part, in a hashed order, so the part's tree grows three levels and takes its inner pages
+// all through the load. The walk packs and moves leaves down. An inner page stays in the page it was given, so the extents the
+// inner pages sit in never empty and the room can't give them back
+#[test]
+fn a_packed_deep_tree_gives_its_extents_back() {
+    let keys = 600_000u64;
+    let index = SortedKeys::new(16, RowCount(keys * 2)).expect("build index");
+    let key_of = |key: u64| {
+        let mut bytes = [0; 16];
+        bytes[0] = 0x42;
+        bytes[1..9].copy_from_slice(&key.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+        bytes
+    };
+    for key in 0..keys {
+        assert_eq!(index.upsert(&key_of(key), entry(key + 1, false), Floors::at(WritePlace(0))), Upserted::Added, "key {key}");
+    }
+    let room = index.room();
+    let per_extent = (room.extent() / 4096) as u64;
+    let used = |index: &SortedKeys| u64::from(index.page_count() - index.free_pages());
+    let held = |index: &SortedKeys| (index.room().committed() / index.room().extent()) as u64 - index.room().empty_extents() as u64;
+    eprintln!("loaded: {} pages in use, {} extents of {} pages hold a page, {} levels", used(&index), held(&index), per_extent, index.deepest());
+    for key in (0..keys).filter(|key| key % 8 != 0) {
+        index.upsert(&key_of(key), entry(keys + key + 1, true), Floors::at(WritePlace(0)));
+    }
+    for pass in 1..=3 {
+        for part in 0..PARTS {
+            let mut from = None;
+            loop {
+                let step = index.purge_step(part, from.as_ref(), WritePlace(u64::MAX));
+                if step.next.is_none() {
+                    break;
+                }
+                from = step.next;
+            }
+        }
+        index.end_purge(WritePlace(NO_FLOOR));
+        eprintln!("pass {pass}: {} pages in use, {} extents hold a page, {} would do, {} levels", used(&index), held(&index), used(&index).div_ceil(per_extent), index.deepest());
+    }
+    assert_eq!(index.entry_count(), RowCount(keys / 8));
+    for key in 0..keys {
+        assert_eq!(index.find(&key_of(key)).is_some(), key % 8 == 0, "key {key}");
+    }
+    assert_eq!(index.check(), Ok(()));
+    let before = room.committed();
+    let given = room.release_spare();
+    eprintln!("release_spare gave {} KiB of {} KiB back", given >> 10, before >> 10);
+    assert!(held(&index) <= used(&index).div_ceil(per_extent) + 2, "{} extents hold a page and {} would do for the {} pages in use", held(&index), used(&index).div_ceil(per_extent), used(&index));
+}

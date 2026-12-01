@@ -852,6 +852,8 @@ fn main() {
     let in_memory_before = in_memory(&store);
     let given_before = store.memory_report().pool_given_back;
     let mut in_memory_peak = in_memory_before;
+    // the window can open while the pools still hold the warm-up's growth, so a growth is any round above the lowest seen so far
+    let (mut in_memory_low, mut has_grown) = (in_memory_before, false);
     touch_stack();
     let mut faults = FaultCounter::new();
     let _first_read = faults.read();
@@ -872,7 +874,10 @@ fn main() {
         if is_growing && rounds % GROWTH_STRETCH < GROWTH_STRETCH / 3 {
             put_fresh(&store, &inputs.small, rounds as u64);
         }
-        in_memory_peak = in_memory_peak.max(in_memory(&store));
+        let now = in_memory(&store);
+        has_grown |= now > in_memory_low;
+        in_memory_low = in_memory_low.min(now);
+        in_memory_peak = in_memory_peak.max(now);
     }
     IS_WINDOW.store(false, Ordering::Release);
     let main_after = main_thread_faults();
@@ -920,8 +925,8 @@ fn main() {
         failures += check_sorted(sorted_before, sorted_after);
     }
     if is_growing {
-        // a give-back can undo a growth before the window ends, so growth reads from the peak the rounds saw
-        let (has_grown, has_given) = (in_memory_peak > in_memory_before, given_after > given_before);
+        // a give-back can undo a growth before the window ends, so growth reads from the rounds, each against the low before it
+        let has_given = given_after > given_before;
         println!(
             "in the window: {in_memory_before} B in memory at the start, {in_memory_peak} B at the peak, {in_memory_after} B at the end, {given_before:?} to {given_after:?} given back"
         );

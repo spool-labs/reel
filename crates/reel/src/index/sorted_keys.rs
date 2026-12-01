@@ -1883,42 +1883,71 @@ impl SortedKeys {
     }
 
     /// Move a leaf into the pool's lowest free page when that sits in a lower extent, so the high extents empty and the give-back
-    /// takes them. Return the page the leaf sits in now. Its held values go
+    /// takes them. Return the page the leaf sits in now. Its held values go. An inner page goes down the same way when the leaf
+    /// is the first under it, so the walk moves each inner page once and none is left holding a high extent
     fn move_down(&self, tree: &mut PartTree, leaf: u32) -> u32 {
         let per_extent = (self.room.extent() / PAGE_BYTES).max(1) as u32;
-        let Some(page) = self.take_page() else {
-            return leaf;
-        };
-        if page / per_extent >= leaf / per_extent {
-            self.give_back(&[page]);
-            return leaf;
-        }
         let first = self.key_at(leaf, self.leaf_entry(0));
         let mut path = PagePath::new();
-        let _leaf = self.descend(tree, &first, &mut path);
-        let count = self.count(leaf);
-        self.init_page(page);
-        self.copy_between(leaf, self.leaf_entry(0), page, self.leaf_entry(0), count * self.leaf_stride);
-        self.set_count(page, count);
-        let (previous, next) = (self.previous(leaf), self.next(leaf));
-        self.set_previous(page, previous);
-        self.set_next(page, next);
-        if previous == NO_PAGE {
-            tree.first_leaf = page;
-        } else {
-            self.set_next(previous, page);
+        if self.descend(tree, &first, &mut path) != leaf {
+            return leaf;
         }
-        if next == NO_PAGE {
-            tree.last_leaf = page;
-        } else {
-            self.set_previous(next, page);
+        let mut moved = leaf;
+        if let Some(page) = self.take_lower(leaf, per_extent) {
+            let count = self.count(leaf);
+            self.init_page(page);
+            self.copy_between(leaf, self.leaf_entry(0), page, self.leaf_entry(0), count * self.leaf_stride);
+            self.set_count(page, count);
+            let (previous, next) = (self.previous(leaf), self.next(leaf));
+            self.set_previous(page, previous);
+            self.set_next(page, next);
+            if previous == NO_PAGE {
+                tree.first_leaf = page;
+            } else {
+                self.set_next(previous, page);
+            }
+            if next == NO_PAGE {
+                tree.last_leaf = page;
+            } else {
+                self.set_previous(next, page);
+            }
+            self.set_child(tree, &path, path.depth, page);
+            self.give_back(&[leaf]);
+            moved = page;
         }
-        match path.depth {
+        let mut level = path.depth;
+        while level > 0 && path.children[level - 1] == 0 {
+            level -= 1;
+            let inner = path.pages[level];
+            if let Some(page) = self.take_lower(inner, per_extent) {
+                let count = self.count(inner);
+                self.init_page(page);
+                self.copy_between(inner, self.inner_entry(0), page, self.inner_entry(0), count * self.inner_stride);
+                self.set_count(page, count);
+                self.set_child(tree, &path, level, page);
+                self.give_back(&[inner]);
+                path.pages[level] = page;
+            }
+        }
+        moved
+    }
+
+    /// Take the pool's lowest free page when it sits in a lower extent than a page, or nothing
+    fn take_lower(&self, from: u32, per_extent: u32) -> Option<u32> {
+        let page = self.take_page()?;
+        if page / per_extent >= from / per_extent {
+            self.give_back(&[page]);
+            return None;
+        }
+        Some(page)
+    }
+
+    /// Point the parent of the page a path reached at a level to another page: the root's word, or the child word above it
+    fn set_child(&self, tree: &mut PartTree, path: &PagePath, level: usize, page: u32) {
+        match level {
             0 => tree.root = page,
-            depth => self.store(path.pages[depth - 1], self.inner_entry(path.children[depth - 1] as usize) + self.key_words, page),
+            level => self.store(path.pages[level - 1], self.inner_entry(path.children[level - 1] as usize) + self.key_words, page),
         }
-        self.give_back(&[leaf]);
-        page
     }
 
     /// Take graves under the floor out of a leaf, and say how many went and the lowest place of a grave that stayed. A full leaf

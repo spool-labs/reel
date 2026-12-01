@@ -78,6 +78,16 @@ const SHRUNK_KEYS: u64 = 400_000;
 const SHRUNK_LOOKS: u64 = 400;
 // rows a shrunk index sim puts or deletes between seals
 const SHRUNK_SEAL_EVERY: u64 = 16_384;
+// keys a value pool sim loads and reads once, and the one in this many it reads over and over
+const VALUE_POOL_KEYS: u64 = 200_000;
+const VALUE_POOL_HOT: u64 = 64;
+// reads a value pool sim makes between the reserve job's looks
+const VALUE_POOL_READS_A_LOOK: u64 = 2_000;
+// the length of a value pool sim's values, and the live keys it reads for the first time each look of its trickle
+const VALUE_POOL_VALUE_BYTES: usize = 600;
+const VALUE_POOL_NEW_A_LOOK: u64 = 8;
+// looks a value pool sim spreads its deletes over
+const VALUE_POOL_DELETE_LOOKS: u64 = 60;
 
 type Store = ReelStore<SimulatedIo>;
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -1195,6 +1205,112 @@ fn a_walk_packs_a_deep_tree_beside_writers() {
     }
     drop(cue);
     store.close().expect("close");
+}
+
+// a store on a budget with max_memory four times it, its target raised there, as a node runs: it loads a column, reads every key
+// once as a resync does, reads a hot set over and over, deletes seven keys in eight, then reads its hot set and holds one new key
+// a second over many decays. Its value pool ends within two steps of its use, its give-backs stop once it settles, and its tree
+// keeps no more than its use and a step. Returns the value pool's bytes in use after the read once and in memory at the end, in MiB
+fn value_pool_after_a_resync(seed: u64) -> (u64, u64) {
+    let io = SimulatedIo::new(Seed(seed));
+    // a budget a pool of held values fits in, as a node's
+    SIM_BUDGET.with(|budget| budget.set(HELD_BUDGET));
+    let most = ByteCount(HELD_BUDGET.0 * 4);
+    let config = StoreConfig { max_memory: Some(most), ..config(RowCount(VALUE_POOL_KEYS)) };
+    SIM_BUDGET.with(|budget| budget.set(BUDGET));
+    let store = ReelStore::open(io.clone(), &config).expect("open");
+    assert_eq!(store.set_memory_target(most), most);
+    let index = store.state.sorted_index(COLUMN).expect("an index");
+    let values = index.values.room();
+    // values short enough for a leaf to hold, long enough that a read once fills the pool past two of its steps
+    let value = |number: u64| {
+        let mut bytes = format!("value-{number:018}").into_bytes();
+        bytes.resize(VALUE_POOL_VALUE_BYTES, b'v');
+        bytes
+    };
+    for number in 0..VALUE_POOL_KEYS {
+        store.put(COLUMN, &key(number), &value(number)).expect("put");
+        if number % SHRUNK_SEAL_EVERY == SHRUNK_SEAL_EVERY - 1 {
+            seal_all(&store, &io);
+        }
+    }
+    seal_all(&store, &io);
+    // the reserve job grows the pool as reads ask it for pages, so the clock moves between runs of reads as a node's does
+    let look = |io: &SimulatedIo| {
+        io.advance_clock(LOOK_APART);
+        settle(io);
+    };
+    for number in 0..VALUE_POOL_KEYS {
+        if number % VALUE_POOL_READS_A_LOOK == 0 {
+            look(&io);
+        }
+        assert_eq!(read(&store, &key(number)), Some(value(number)));
+    }
+    look(&io);
+    let read_once = values.used() as u64 >> 20;
+    let is_hot = |number: u64| number.is_multiple_of(VALUE_POOL_HOT);
+    for _round in 0..3 {
+        for number in (0..VALUE_POOL_KEYS).filter(|number| is_hot(*number)) {
+            assert_eq!(read(&store, &key(number)), Some(value(number)));
+        }
+        look(&io);
+    }
+    // reads go on at every look from here, as a node's catch-up does, so the pool's use rises at each look while the deletes
+    // run, and a give-back has no look with no fill
+    let deleted: Vec<u64> = (0..VALUE_POOL_KEYS).filter(|number| number % 8 != 0).collect();
+    let deletes_a_look = (deleted.len() as u64).div_ceil(VALUE_POOL_DELETE_LOOKS) as usize;
+    let late = |number: u64| key(u64::MAX / 2 + number);
+    let mut given_settled = 0;
+    for look in 0..SHRUNK_LOOKS {
+        for number in deleted.iter().skip(look as usize * deletes_a_look).take(deletes_a_look) {
+            store.delete(COLUMN, &key(*number)).expect("delete");
+        }
+        store.put(COLUMN, &late(look), &value(look)).expect("put");
+        seal_all(&store, &io);
+        for _read in 0..2 {
+            assert_eq!(read(&store, &late(look)), Some(value(look)));
+        }
+        // a few live keys read for the first time in a while, so the pool's use rises at every look
+        for number in (0..VALUE_POOL_KEYS).skip((look * VALUE_POOL_NEW_A_LOOK * 8) as usize).step_by(8).take(VALUE_POOL_NEW_A_LOOK as usize) {
+            assert_eq!(read(&store, &key(number)), Some(value(number)));
+        }
+        for number in (0..VALUE_POOL_KEYS).filter(|number| is_hot(*number)).step_by(16) {
+            assert_eq!(read(&store, &key(number)), Some(value(number)));
+        }
+        io.advance_clock(Nanoseconds(1_000_000_000));
+        settle(&io);
+        if look == SHRUNK_LOOKS * 3 / 4 {
+            given_settled = values.given_back();
+        }
+    }
+    let (committed, used, step) = (values.committed(), values.used(), values.step());
+    eprintln!(
+        "values {} MiB in use after the read once, {} MiB at the end with {} MiB in use, step {} MiB, given back {} MiB; tree {} MiB with {} MiB free",
+        read_once,
+        committed >> 20,
+        used >> 20,
+        step >> 20,
+        values.given_back() >> 20,
+        index.tree_bytes().0.0 >> 20,
+        index.tree_bytes().1.0 >> 20,
+    );
+    assert!(committed <= used + 2 * step, "the value pool holds {committed} B for {used} B in use, step {step} B");
+    assert_eq!(values.given_back(), given_settled, "the value pool still gives back and takes again once settled");
+    let (tree, free) = index.tree_bytes();
+    assert!(free.0 as usize <= 2 * index.room().step(), "the tree holds {} B free of {} B", free.0, tree.0);
+    for number in (0..VALUE_POOL_KEYS).step_by(13) {
+        let expected = (number % 8 == 0).then(|| value(number));
+        assert_eq!(read(&store, &key(number)), expected, "key {number}");
+    }
+    store.close().expect("close");
+    (read_once, (committed >> 20) as u64)
+}
+
+// the value pool a resync's reads filled comes back to its use once the hot reads alone go on
+#[test]
+fn a_resync_leaves_the_value_pool_its_use() {
+    let (read_once, at_end) = value_pool_after_a_resync(97);
+    eprintln!("value pool: {read_once} MiB in use after the read once, {at_end} MiB in memory at the end");
 }
 
 // merges move each kept row's entry to the listed output before the inputs go: mid-copy and after, every get answers from the

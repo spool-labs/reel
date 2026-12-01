@@ -481,6 +481,60 @@ fn a_walk_packs_a_sparse_index() {
     assert_eq!(index.check(), Ok(()));
 }
 
+// a value pool whose few held values sit in every extent keeps them all at a give-back and notes itself pinned. A sweep that lets
+// go of the values past what it meant to keep empties the extents past that, and the next give-back takes them, while the values
+// under the line stay held
+#[test]
+fn a_value_sweep_unpins_the_high_extents() {
+    use reel::index::value_pages::{VALUE_PAGE_BYTES, ValuePages};
+    use std::sync::Arc;
+    let keys = 20_000u64;
+    let pages = 4_096u32;
+    let pool = Arc::new(ValuePages::growing(pages, &[pages], pages, pages).expect("pool"));
+    let index = SortedKeys::new(16, RowCount(keys)).expect("build index").holding_values(Arc::clone(&pool), (0, true));
+    for key in 0..keys {
+        index.upsert(&ordered_key(key), entry(key + 1, false), Floors::at(WritePlace(0)));
+    }
+    let value = [7u8; 600];
+    let hold = |key: u64| {
+        let row = entry(key + 1, false);
+        index.hold_value(&ordered_key(key), (row.place, row.segment, row.offset), &value)
+    };
+    for key in 0..keys {
+        assert!(hold(key), "key {key} held nothing");
+    }
+    // keys in order fill each leaf whole and its chain takes the pool's next pages, so a key taken out of three leaves in four
+    // lets their chains go and leaves one chain in about every extent
+    let leaf = index.leaf_capacity() as u64;
+    for first in (0..keys).step_by(leaf as usize).filter(|first| !(first / leaf).is_multiple_of(4)) {
+        index.remove_range(&ordered_key(first), Some(&ordered_key(first + 1)), WritePlace(u64::MAX));
+    }
+    let room = pool.room();
+    let decay = reel::pool_room::decay_nanos();
+    let committed = room.committed();
+    room.release_idle(1);
+    room.release_idle(1 + decay);
+    let _released = room.finish_releases();
+    let pinned = room.take_pinned().expect("a pool held in every extent reads as pinned");
+    assert!(room.committed() > pinned + room.extent(), "the pool gave back {} of {committed} B with a page in every extent", committed - room.committed());
+    let line = pinned.div_ceil(VALUE_PAGE_BYTES) as u32;
+    for part in 0..PARTS {
+        let mut from = None;
+        loop {
+            from = index.drop_values_past(part, from.as_ref(), line);
+            if from.is_none() {
+                break;
+            }
+        }
+    }
+    room.release_idle(2 * decay);
+    room.release_idle(3 * decay + 1);
+    let _released = room.finish_releases();
+    assert!(room.committed() <= pinned + room.extent(), "the pool holds {} B past the line at {pinned} B", room.committed());
+    assert!(room.used() > 0 && room.used() <= pinned, "{} B in use, the line at {pinned} B", room.used());
+    assert_eq!(index.check(), Ok(()));
+}
+
 // a drop gives every page back and marks the index from segment 0 with every entry counted past capacity, the parts read empty,
 // and the index takes rows again and clears its mark once a refill puts them back
 #[test]

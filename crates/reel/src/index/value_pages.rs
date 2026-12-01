@@ -230,6 +230,24 @@ impl ValuePages {
         Some((chain, true))
     }
 
+    /// Check a live chain has a page at or past a line
+    pub fn chain_reaches(&self, chain: HeldChain, line: u32) -> bool {
+        if !self.is_live(chain) {
+            return false;
+        }
+        let mut page = chain.first;
+        for _page in 0..MOST_CHAIN_PAGES {
+            if page >= line {
+                return true;
+            }
+            page = self.next(page);
+            if page == NO_VALUE_PAGE {
+                return false;
+            }
+        }
+        false
+    }
+
     /// Give a leaf's whole chain back, moving every page's generation first
     pub fn drop_chain(&self, sharer: usize, chain: HeldChain) {
         if !self.is_live(chain) {

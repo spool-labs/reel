@@ -263,8 +263,16 @@ pub struct PoolRoom {
     /// Set when the host had no room for the next step, and cleared once a step fits. A summary is never short: its rows must stay,
     /// so its writer grows it inline with no host check, and pools_short can read 0 while the summary is what went over
     is_short: AtomicBool,
-    /// Since when the room has held more than an extent past its use with no fill, or 0
+    /// Since when the room has held more than an extent past its use, or 0
     over_since: AtomicU64,
+    /// The most use the job saw since over_since, which a give-back at the decay's end keeps
+    peak_used: AtomicUsize,
+    /// The use the job saw at its last look, and whether use rose at any look since over_since
+    window_used: AtomicUsize,
+    has_risen: AtomicBool,
+    /// The bytes a give-back at a decay's end meant to keep and couldn't, since no extent past them was empty, or 0. A sweep that
+    /// lets go of the values past it takes it
+    pinned_at: AtomicUsize,
     /// The least use the job saw since over_since, and the use an idle trim left. Use past it is fill
     idle_used: AtomicUsize,
     /// Set by an idle trim, and cleared by the next grow. A trimmed room grows a step once fill comes, and not before
@@ -398,6 +406,10 @@ impl PoolRoom {
             has_failed: AtomicBool::new(false),
             is_short: AtomicBool::new(false),
             over_since: AtomicU64::new(0),
+            peak_used: AtomicUsize::new(0),
+            window_used: AtomicUsize::new(0),
+            has_risen: AtomicBool::new(false),
+            pinned_at: AtomicUsize::new(0),
             idle_used: AtomicUsize::new(0),
             is_refused: AtomicBool::new(false),
             is_trimmed: AtomicBool::new(false),
@@ -712,9 +724,12 @@ impl PoolRoom {
         Ok(())
     }
 
-    /// Give back the highest empty extents of a paged pool that has held more than an extent past its use with no fill for the
-    /// decay, down to its use and one extent, and return the bytes given back. A room emptied when idle with no page in use gives
-    /// its lowest extent back too, and its first page after that waits for the job's step as any page past a full room does
+    /// Give back the highest empty extents of a paged pool that has held more than an extent past its use for the decay, and
+    /// return the bytes given back. A pool whose use never rose over the decay gives back down to its use and one extent and reads
+    /// as trimmed, and one with no page in use gives its lowest extent back too, its first page after that waiting for the job's
+    /// step as any page past a full room does. A pool whose use rose gives back only past two steps over its peak, down to one
+    /// step over it, and stays untrimmed, so a slow rise keeps a step free and no step goes and comes back every decay. A give-back
+    /// that found no empty extent past what it meant to keep notes the room pinned there
     pub fn release_idle(&self, now: u64) -> usize {
         let Some(pages) = &self.pages else {
             return 0;
@@ -730,28 +745,54 @@ impl PoolRoom {
             self.over_since.store(0, Ordering::Relaxed);
             return 0;
         }
-        // fill since the job last looked starts the decay over, so a pool in use keeps its step
+        // a trimmed room keeps the use its trim left, so the fill since reads as fill when next_step looks after this
+        if !(self.is_trimmed.load(Ordering::Acquire) && used > self.idle_used.load(Ordering::Relaxed)) {
+            self.idle_used.store(used, Ordering::Relaxed);
+        }
         let since = self.over_since.load(Ordering::Relaxed);
-        if since == 0 || used > self.idle_used.load(Ordering::Relaxed) {
+        if since == 0 {
             self.over_since.store(now, Ordering::Relaxed);
-            // a trimmed room keeps the use its trim left, so the fill since reads as fill when next_step looks after this
-            if self.is_trimmed.load(Ordering::Acquire) {
-                self.idle_used.fetch_min(used, Ordering::Relaxed);
-            } else {
-                self.idle_used.store(used, Ordering::Relaxed);
-            }
+            self.peak_used.store(used, Ordering::Relaxed);
+            self.window_used.store(used, Ordering::Relaxed);
+            self.has_risen.store(false, Ordering::Relaxed);
             return 0;
         }
-        self.idle_used.store(used, Ordering::Relaxed);
+        let peak = self.peak_used.fetch_max(used, Ordering::Relaxed).max(used);
+        if used > self.window_used.swap(used, Ordering::Relaxed) {
+            self.has_risen.store(true, Ordering::Relaxed);
+        }
         if now.saturating_sub(since) < decay_nanos() {
             return 0;
         }
-        let given = if is_emptied { self.release_all_empty(pages) } else { self.release_down_to(pages, keep) };
+        self.over_since.store(0, Ordering::Relaxed);
+        if self.has_risen.load(Ordering::Relaxed) {
+            let step = self.step();
+            if committed <= peak + 2 * step {
+                return 0;
+            }
+            return self.release_pinned(pages, peak + step);
+        }
+        let given = if is_emptied { self.release_all_empty(pages) } else { self.release_pinned(pages, keep) };
         if self.committed() < committed {
             self.is_trimmed.store(true, Ordering::Release);
         }
-        self.over_since.store(0, Ordering::Relaxed);
         given
+    }
+
+    /// Give back empty extents down to this many bytes, and note the room pinned there when one past it holds a page
+    fn release_pinned(&self, pages: &RoomPages, keep: usize) -> usize {
+        let given = self.release_down_to(pages, keep);
+        let is_pinned = self.committed() > keep + self.extent;
+        self.pinned_at.store(if is_pinned { keep } else { 0 }, Ordering::Relaxed);
+        given
+    }
+
+    /// Take the bytes a give-back meant to keep and couldn't, once, or nothing when the room isn't pinned
+    pub fn take_pinned(&self) -> Option<usize> {
+        match self.pinned_at.swap(0, Ordering::Relaxed) {
+            0 => None,
+            keep => Some(keep),
+        }
     }
 
     /// Give back the highest empty extents of a paged pool past what it wants now, with no decay and no cap, and return the bytes
@@ -1376,10 +1417,12 @@ mod tests {
             room.give_page(page_number);
         }
         room.note_used(32 * page);
-        // fill while the decay runs starts it over
+        // a rise while the decay runs keeps the room a step past its peak, and it gives back only past two
         assert_eq!(room.release_idle(1), 0);
         room.note_used(33 * page);
-        assert_eq!(room.release_idle(1 + DECAY_NANOS), 0, "a room in use gave back");
+        assert!(room.release_idle(1 + DECAY_NANOS) > 0, "a room two steps past its peak gave nothing back");
+        assert!(room.committed() > 33 * page && room.committed() <= 33 * page + step, "a risen room kept {} B for a peak of {} B", room.committed(), 33 * page);
+        // a decay with no rise trims it to its use and an extent
         room.note_used(32 * page);
         assert_eq!(room.release_idle(2 + DECAY_NANOS), 0, "a room gave back before it decayed");
         assert!(room.release_idle(2 + 2 * DECAY_NANOS) > 0, "an idle room gave nothing back");

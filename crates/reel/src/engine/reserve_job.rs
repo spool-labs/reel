@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::atomic::AtomicBool;
 
 use reel_core::units::{ByteCount, FileOffset, Nanoseconds, RowCount};
-use crate::index::sorted_keys::planned_index_bytes;
+use crate::index::sorted_keys::{PARTS, PackedKey, planned_index_bytes};
 
 use crate::engine::complete_path::refill_ceiling;
 use crate::engine::rebalance::{rebalance, room_for_arena};
@@ -85,13 +85,29 @@ pub static IDLE_GIVE_BACK_OFF: AtomicBool = AtomicBool::new(false);
 pub struct ReserveJob<Backend: Io> {
     pub state: Arc<EngineState<Backend>>,
     pub started: Vec<WritebackMark>,
+    /// A sweep of the held values whose chains reach the value pool's high extents, under way
+    value_sweep: std::sync::Mutex<Option<ValueSweep>>,
 }
+
+/// A sweep over the sorted indexes' leaves that lets go of held values in the value pool's high extents, part by part
+#[derive(Clone, Copy, Debug)]
+struct ValueSweep {
+    /// The index among the store's sorted indexes, the part, and the key the next run starts from
+    index: usize,
+    part: usize,
+    from: Option<PackedKey>,
+    /// The first value page past what the pool used and an extent when the sweep began
+    line: u32,
+}
+
+/// Runs of leaves a value sweep goes through each look
+const VALUE_SWEEP_RUNS: usize = 16;
 
 impl<Backend: Io> ReserveJob<Backend> {
     /// Start with nothing sent for any slot
     pub fn new(state: Arc<EngineState<Backend>>) -> Self {
         let started = touched_filled(state.queues.len(), WritebackMark { segment: SegmentNumber(0), through: 0 });
-        Self { state, started }
+        Self { state, started, value_sweep: std::sync::Mutex::new(None) }
     }
 
     /// Find an open segment with enough new bytes, and clone its handle so the call runs with no lock held
@@ -197,6 +213,7 @@ impl<Backend: Io> ReserveJob<Backend> {
         }
         // a record cache shard that went a decay with no read of its values gives them and its pages back
         let _given = self.state.record_cache.give_back_idle(now);
+        self.step_value_sweep();
         let target = self.hold_to_target(now);
         self.step_idle_shares(now, target);
         self.wake_idle_jobs(now);
@@ -381,6 +398,44 @@ impl<Backend: Io> ReserveJob<Backend> {
     /// Read the memory the store holds now, as the report gives it
     pub fn held_bytes(&self) -> u64 {
         self.state.held_bytes()
+    }
+
+    /// Let go of the held values whose chains reach past what the value pool meant to keep, a few runs of leaves a look, once a
+    /// give-back at a decay's end found the extents past it held. Reads hold those values again in the lowest free pages, so the
+    /// high extents empty and the next give-back takes them. The sweep ends early once the pool's use passes its line
+    fn step_value_sweep(&self) {
+        let state = &self.state;
+        let Some(first) = state.sorted.iter().flatten().next() else {
+            return;
+        };
+        let room = first.values.room();
+        let mut sweep = hold(&self.value_sweep);
+        if sweep.is_none() {
+            let Some(keep) = room.take_pinned() else {
+                return;
+            };
+            let line = (keep.div_ceil(VALUE_PAGE_BYTES)).min(u32::MAX as usize) as u32;
+            *sweep = Some(ValueSweep { index: 0, part: 0, from: None, line });
+        }
+        let Some(mut at) = *sweep else {
+            return;
+        };
+        for _run in 0..VALUE_SWEEP_RUNS {
+            let index = state.sorted.iter().flatten().nth(at.index);
+            let Some(index) = index.filter(|_index| room.used() <= at.line as usize * VALUE_PAGE_BYTES) else {
+                *sweep = None;
+                return;
+            };
+            at.from = index.drop_values_past(at.part, at.from.as_ref(), at.line);
+            if at.from.is_none() {
+                at.part += 1;
+                if at.part == PARTS {
+                    at.part = 0;
+                    at.index += 1;
+                }
+            }
+        }
+        *sweep = Some(at);
     }
 
     /// Walk the ladder down to the store's memory target when it holds more, lift the caps once it has held well under the target

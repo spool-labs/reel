@@ -73,6 +73,8 @@ pub const PURGE_STEP_LEAVES: usize = 4;
 pub const PURGE_GRAVES: u64 = 4_096;
 /// A purge walk waits for the graves to be one entry in this many, and for this share more before it walks again
 pub const PURGE_SHARE: u64 = 8;
+/// Leaves a drop of held values goes through under one hold of a part's lock
+pub const VALUE_DROP_LEAVES: usize = 64;
 /// Pages a tree may hold past twice what its entries fill densely before a walk packs its leaves
 pub const SPARSE_SLACK_PAGES: u64 = 256;
 
@@ -696,14 +698,42 @@ impl SortedKeys {
             if self.values.free_pages().saturating_sub(before) >= pages {
                 break;
             }
-            let tree = self.write_part((first + turn) % PARTS);
-            let mut leaf = tree.first_leaf;
-            while leaf != NO_PAGE {
-                self.drop_values(leaf);
-                leaf = self.next(leaf);
+            // the part's lock goes between runs of leaves, so a part that holds the whole index stalls its readers for a run at most
+            let part = (first + turn) % PARTS;
+            let mut from = None;
+            loop {
+                from = self.drop_values_past(part, from.as_ref(), 0);
+                if from.is_none() {
+                    break;
+                }
             }
         }
         self.values.free_pages().saturating_sub(before)
+    }
+
+    /// Let go of the held values of a run of leaves of one part, from a key on, whose chains reach a value page at or past a line,
+    /// and return the key the next run starts from, or nothing once the part is done. Reads of those keys hold them again in the
+    /// lowest free pages, so the extents past the line empty for the give-back
+    pub fn drop_values_past(&self, part: usize, from: Option<&PackedKey>, line: u32) -> Option<PackedKey> {
+        let tree = self.write_part(part);
+        if tree.levels == 0 {
+            return None;
+        }
+        let mut leaf = match from {
+            Some(key) => self.descend(&tree, key, &mut PagePath::new()),
+            None => tree.first_leaf,
+        };
+        for _leaf in 0..VALUE_DROP_LEAVES {
+            if leaf == NO_PAGE {
+                return None;
+            }
+            let chain = self.chain_of(leaf);
+            if chain != HeldChain::NONE && (line == 0 || self.values.chain_reaches(chain, line)) {
+                self.drop_values(leaf);
+            }
+            leaf = self.next(leaf);
+        }
+        (leaf != NO_PAGE).then(|| self.key_at(leaf, self.leaf_entry(0)))
     }
 
     /// Mark the index at a segment whose rows it couldn't take, so reads from that segment on ask the footers until a refill

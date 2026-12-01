@@ -793,7 +793,8 @@ impl<Backend: Io> EngineState<Backend> {
         open.map(|segment| segment.lowest_place).min().unwrap_or(next).min(next)
     }
 
-    /// Find a sorted index of a volume whose graves a purge walk could take out now, and start one at its first part
+    /// Find a sorted index of a volume whose graves a purge walk could take out, or whose sparse leaves it could pack, and start
+    /// one at its first part
     pub fn start_grave_purge(&self, index: usize) -> Option<GravePurge> {
         let volume = &self.volumes[index];
         for (id, sorted) in self.sorted.iter().enumerate() {

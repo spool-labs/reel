@@ -73,6 +73,8 @@ pub const PURGE_STEP_LEAVES: usize = 4;
 pub const PURGE_GRAVES: u64 = 4_096;
 /// A purge walk waits for the graves to be one entry in this many, and for this share more before it walks again
 pub const PURGE_SHARE: u64 = 8;
+/// Pages a tree may hold past twice what its entries fill densely before a walk packs its leaves
+pub const SPARSE_SLACK_PAGES: u64 = 256;
 
 /// Where a key's newest sealed row sits
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -234,6 +236,10 @@ pub struct SortedKeys {
     purge_graves_after: AtomicU64,
     /// The lowest place of a grave the last whole purge walk kept, which the next waits for the floor to pass. 0 arms a walk
     purge_kept_after: AtomicU64,
+    /// The tree pages in use and the entries when the last whole walk ended. The next packs again once the pages grow by a share
+    /// or the entries fall by one
+    purge_pages_after: AtomicU64,
+    purge_entries_after: AtomicU64,
     mark: AtomicU64,
     /// The add floor of the mark that stands: every row under it was offered before the mark, or NO_FLOOR for none known
     add_floor: AtomicU64,
@@ -426,6 +432,8 @@ impl SortedKeys {
             graves_removed: AtomicU64::new(0),
             purge_graves_after: AtomicU64::new(0),
             purge_kept_after: AtomicU64::new(0),
+            purge_pages_after: AtomicU64::new(0),
+            purge_entries_after: AtomicU64::new(0),
             mark: AtomicU64::new(NO_MARK),
             add_floor: AtomicU64::new(NO_FLOOR),
             past_capacity: AtomicU64::new(0),
@@ -486,6 +494,21 @@ impl SortedKeys {
         self.room.free_pages()
     }
 
+    /// Read the bytes of the tree's pages in memory and of the free ones among them
+    pub fn tree_bytes(&self) -> (ByteCount, ByteCount) {
+        let bytes = |pages: u32| ByteCount(u64::from(pages) * PAGE_BYTES as u64);
+        (bytes(self.page_count()), bytes(self.free_pages()))
+    }
+
+    /// Read the bytes of the shared value pool's pages in memory and of the free ones among them, on the index that owns it
+    pub fn value_bytes(&self) -> (ByteCount, ByteCount) {
+        if !self.owns_values {
+            return (ByteCount(0), ByteCount(0));
+        }
+        let bytes = |pages: u32| ByteCount(u64::from(pages) * crate::index::value_pages::VALUE_PAGE_BYTES as u64);
+        (bytes(self.values.page_count()), bytes(self.values.free_pages()))
+    }
+
     /// Read the levels of the deepest part, for tests
     pub fn deepest(&self) -> usize {
         (0..PARTS).map(|part| self.parts.read(part).levels).max().unwrap_or(0)
@@ -506,12 +529,15 @@ impl SortedKeys {
         self.graves_removed.load(Memory::Relaxed)
     }
 
-    /// Check a purge walk may go over the index now: it has no mark and wasn't dropped, its graves are many and a share of its
-    /// entries, and since the last whole walk the floor passed a grave that walk kept or the graves grew by a share. The floor is
-    /// read last, and only when the rest holds
+    /// Check a purge walk may go over the index now: it has no mark and wasn't dropped, and its leaves are sparse, or its graves are
+    /// many and a share of its entries and since the last whole walk the floor passed a grave that walk kept or the graves grew by
+    /// a share. The floor is read last, and only when the rest holds
     pub fn is_purge_due(&self, floor: impl FnOnce() -> WritePlace) -> bool {
         if self.mark().is_some() || self.is_dropped() {
             return false;
+        }
+        if self.is_sparse() {
+            return true;
         }
         let graves = self.graves.load(Memory::Acquire);
         if graves < PURGE_GRAVES || graves.saturating_mul(PURGE_SHARE) < self.entries.load(Memory::Acquire) {
@@ -521,10 +547,25 @@ impl SortedKeys {
         graves >= after.saturating_add((after / PURGE_SHARE).max(PURGE_GRAVES)) || floor().0 > self.purge_kept_after.load(Memory::Acquire)
     }
 
-    /// Note a purge walk went over every part: the graves it left and the lowest place of a grave it kept
+    /// Check the tree holds more than twice the pages its entries fill densely, past a slack, and since the last whole walk its
+    /// pages grew by a share or its entries fell by one. Deletes after a load leave leaves sparse, and a walk packs them
+    pub fn is_sparse(&self) -> bool {
+        let used = u64::from(self.page_count().saturating_sub(self.free_pages()));
+        let entries = self.entries.load(Memory::Acquire);
+        let dense = entries.div_ceil((self.leaf_capacity * 3 / 4) as u64);
+        if used <= dense.saturating_mul(2).saturating_add(SPARSE_SLACK_PAGES) {
+            return false;
+        }
+        let (pages_after, entries_after) = (self.purge_pages_after.load(Memory::Acquire), self.purge_entries_after.load(Memory::Acquire));
+        used > pages_after.saturating_add(pages_after / PURGE_SHARE) || entries.saturating_add(entries / PURGE_SHARE) < entries_after
+    }
+
+    /// Note a purge walk went over every part: the graves it left, the lowest place of a grave it kept, and the tree pages in use
     pub fn end_purge(&self, lowest_kept: WritePlace) {
         self.purge_graves_after.store(self.graves.load(Memory::Acquire), Memory::Release);
         self.purge_kept_after.store(lowest_kept.0, Memory::Release);
+        self.purge_pages_after.store(u64::from(self.page_count().saturating_sub(self.free_pages())), Memory::Release);
+        self.purge_entries_after.store(self.entries.load(Memory::Acquire), Memory::Release);
     }
 
     /// Let the next purge walk go once the graves are many enough, as the end of a refill does
@@ -533,9 +574,10 @@ impl SortedKeys {
         self.purge_kept_after.store(0, Memory::Release);
     }
 
-    /// Take the grave entries under the floor out of a few leaves of one part, from a key on, and say what went. A leaf that sheds
-    /// every entry leaves the tree. Nothing goes while a mark stands: the index lacks rows past it, and a grave may hide one. The
-    /// caller reads the floor before this takes the part's lock
+    /// Take the grave entries under the floor out of a few leaves of one part, from a key on, pack the leaves after each one into
+    /// it while they fit, and move it into a lower extent's free page, so the high extents empty for the give-back. Say what went.
+    /// A leaf that sheds every entry leaves the tree. Nothing goes while a mark stands: the index lacks rows past it, and a grave
+    /// may hide one. The caller reads the floor before this takes the part's lock
     pub fn purge_step(&self, part: usize, from: Option<&PackedKey>, floor: WritePlace) -> PurgeStep {
         let mut step = PurgeStep { removed: 0, lowest_kept: WritePlace(NO_FLOOR), leaves: 0, next: None };
         let mut tree = self.write_part(part);
@@ -548,17 +590,24 @@ impl SortedKeys {
         };
         while leaf != NO_PAGE && step.leaves < PURGE_STEP_LEAVES as u64 {
             let next = self.next(leaf);
-            let first = self.key_at(leaf, self.leaf_entry(0));
-            let (went, lowest_kept) = self.purge_graves(&mut tree, leaf, floor);
-            step.removed += went;
-            step.lowest_kept = step.lowest_kept.min(lowest_kept);
-            if self.count(leaf) == 0 {
-                let mut path = PagePath::new();
-                let _leaf = self.descend(&tree, &first, &mut path);
-                self.remove_leaf(&mut tree, &path, leaf);
+            if !self.purge_leaf(&mut tree, leaf, floor, &mut step) {
+                leaf = next;
+                continue;
             }
-            step.leaves += 1;
-            leaf = next;
+            // the leaves after take their place in this one while they fit, each shed of its graves first. A step that runs out
+            // here starts the next from this leaf, so it goes on taking leaves in
+            let mut is_full = false;
+            while step.leaves < PURGE_STEP_LEAVES as u64 {
+                let next = self.next(leaf);
+                if next == NO_PAGE || (self.purge_leaf(&mut tree, next, floor, &mut step) && !self.merge_next(&mut tree, leaf)) {
+                    is_full = true;
+                    break;
+                }
+            }
+            if !is_full {
+                break;
+            }
+            leaf = self.next(self.move_down(&mut tree, leaf));
         }
         if leaf != NO_PAGE && tree.levels > 0 {
             step.next = Some(self.key_at(leaf, self.leaf_entry(0)));
@@ -670,6 +719,11 @@ impl SortedKeys {
 
     /// Clear a mark a refill from it made good, and say whether it went. A row that found no room since the refill began keeps it
     pub fn clear_mark(&self, mark: SegmentNumber, missed: RowCount) -> bool {
+        // a row that found no room since the refill began keeps the mark, which stays where it is, so no seal reads the index
+        // unmarked between a take-out and a put-back
+        if self.past_capacity.load(Memory::Acquire) != missed.0 {
+            return false;
+        }
         self.clears.fetch_add(1, Memory::AcqRel);
         if self.mark.compare_exchange(mark.0, NO_MARK, Memory::AcqRel, Memory::Acquire).is_err() {
             return false;
@@ -1786,6 +1840,85 @@ impl SortedKeys {
         if count == 1 {
             self.remove_leaf(tree, path, leaf);
         }
+    }
+
+    /// Shed a leaf's graves under the floor into a step's counts, and take the leaf out of the tree if it emptied. Say whether it stays
+    fn purge_leaf(&self, tree: &mut PartTree, leaf: u32, floor: WritePlace, step: &mut PurgeStep) -> bool {
+        let first = self.key_at(leaf, self.leaf_entry(0));
+        let (went, lowest_kept) = self.purge_graves(tree, leaf, floor);
+        step.removed += went;
+        step.lowest_kept = step.lowest_kept.min(lowest_kept);
+        step.leaves += 1;
+        if self.count(leaf) > 0 {
+            return true;
+        }
+        let mut path = PagePath::new();
+        let _leaf = self.descend(tree, &first, &mut path);
+        self.remove_leaf(tree, &path, leaf);
+        false
+    }
+
+    /// Take the next leaf's entries into this one when both fit in three quarters of a leaf and the next one isn't its parent's
+    /// first child, so the separator that goes with it leaves its keys routed here. Say whether it merged. The leaves' held
+    /// values go
+    fn merge_next(&self, tree: &mut PartTree, leaf: u32) -> bool {
+        let next = self.next(leaf);
+        if next == NO_PAGE {
+            return false;
+        }
+        let (count, more) = (self.count(leaf), self.count(next));
+        if count + more > self.leaf_capacity * 3 / 4 {
+            return false;
+        }
+        let first = self.key_at(next, self.leaf_entry(0));
+        let mut path = PagePath::new();
+        if self.descend(tree, &first, &mut path) != next || path.depth == 0 || path.children[path.depth - 1] == 0 {
+            return false;
+        }
+        self.copy_between(next, self.leaf_entry(0), leaf, self.leaf_entry(count), more * self.leaf_stride);
+        self.set_count(leaf, count + more);
+        self.set_count(next, 0);
+        self.remove_leaf(tree, &path, next);
+        true
+    }
+
+    /// Move a leaf into the pool's lowest free page when that sits in a lower extent, so the high extents empty and the give-back
+    /// takes them. Return the page the leaf sits in now. Its held values go
+    fn move_down(&self, tree: &mut PartTree, leaf: u32) -> u32 {
+        let per_extent = (self.room.extent() / PAGE_BYTES).max(1) as u32;
+        let Some(page) = self.take_page() else {
+            return leaf;
+        };
+        if page / per_extent >= leaf / per_extent {
+            self.give_back(&[page]);
+            return leaf;
+        }
+        let first = self.key_at(leaf, self.leaf_entry(0));
+        let mut path = PagePath::new();
+        let _leaf = self.descend(tree, &first, &mut path);
+        let count = self.count(leaf);
+        self.init_page(page);
+        self.copy_between(leaf, self.leaf_entry(0), page, self.leaf_entry(0), count * self.leaf_stride);
+        self.set_count(page, count);
+        let (previous, next) = (self.previous(leaf), self.next(leaf));
+        self.set_previous(page, previous);
+        self.set_next(page, next);
+        if previous == NO_PAGE {
+            tree.first_leaf = page;
+        } else {
+            self.set_next(previous, page);
+        }
+        if next == NO_PAGE {
+            tree.last_leaf = page;
+        } else {
+            self.set_previous(next, page);
+        }
+        match path.depth {
+            0 => tree.root = page,
+            depth => self.store(path.pages[depth - 1], self.inner_entry(path.children[depth - 1] as usize) + self.key_words, page),
+        }
+        self.give_back(&[leaf]);
+        page
     }
 
     /// Take graves under the floor out of a leaf, and say how many went and the lowest place of a grave that stayed. A full leaf

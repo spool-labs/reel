@@ -72,6 +72,12 @@ const MOST_PURGE_STEPS: u64 = 200_000;
 const PURGE_WRITE_EVERY: u64 = 64;
 // rounds of the store's own merges a test waits before it gives up
 const MOST_MERGE_ROUNDS: u64 = 2_000;
+// keys a shrunk index sim loads before it deletes seven in eight
+const SHRUNK_KEYS: u64 = 400_000;
+// seconds a shrunk index sim waits for the give-back, past ten decays
+const SHRUNK_LOOKS: u64 = 400;
+// rows a shrunk index sim puts or deletes between seals
+const SHRUNK_SEAL_EVERY: u64 = 16_384;
 
 type Store = ReelStore<SimulatedIo>;
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -884,7 +890,9 @@ fn old_value_in_an_output_past_the_mark(seed: u64, is_cued: bool) {
     let mut filled = 0;
     while index().mark().is_none() {
         for number in filled..filled + FILL_STEP {
-            store.put(COLUMN, &one_part_key(number), b"filler").expect("put");
+            // keys in order past K, so each seal's segment covers a range of its own and no point is crowded: a crowded point
+            // sends the pick to an overlap merge ahead of the forced segment
+            store.put(COLUMN, &extra_key(number), b"filler").expect("put");
         }
         filled += FILL_STEP;
         seal_all(&store, &io);
@@ -898,6 +906,7 @@ fn old_value_in_an_output_past_the_mark(seed: u64, is_cued: bool) {
     // with no cue the merge goes by its own rows, as one does whose dead counts a crash took
     job.rewrite.is_blind_outside = !is_cued;
     assert!(job.rewrite.start(), "the merge never started");
+    assert_eq!(job.rewrite.picked_as, Some(reel_core::maintenance_report::PickOutcome::Forced), "the pick took another merge");
     while job.rewrite.is_running() {
         job.rewrite.step();
     }
@@ -1053,6 +1062,57 @@ fn a_purge_walk_takes_out_the_graves_the_floor_passed() {
     }
     drop(cue);
     store.close().expect("close");
+}
+
+// an index that grew for a bulk load and then lost seven keys in eight packs its sparse leaves and moves them down, and the reserve
+// job gives the emptied extents back, quiet or beside a put every look. Every key reads as the model says, and the index checks
+#[test]
+fn a_shrunk_index_packs_and_gives_its_pages_back() {
+    let tree_bytes = |store: &Store| {
+        let reading = report(store).sorted_columns.iter().find(|reading| reading.column == COLUMN).copied().expect("a reading");
+        reading.tree_bytes.0
+    };
+    for is_trickling in [false, true] {
+        let io = SimulatedIo::new(Seed(96));
+        let store = open(&io, RowCount(SHRUNK_KEYS));
+        for number in 0..SHRUNK_KEYS {
+            store.put(COLUMN, &key(number), b"value").expect("put");
+            if number % SHRUNK_SEAL_EVERY == SHRUNK_SEAL_EVERY - 1 {
+                seal_all(&store, &io);
+            }
+        }
+        seal_all(&store, &io);
+        let loaded = tree_bytes(&store);
+        for number in (0..SHRUNK_KEYS).filter(|number| number % 8 != 0) {
+            store.delete(COLUMN, &key(number)).expect("delete");
+            if number % SHRUNK_SEAL_EVERY == SHRUNK_SEAL_EVERY - 1 {
+                seal_all(&store, &io);
+            }
+        }
+        seal_all(&store, &io);
+        let mut late = 0;
+        for _look in 0..SHRUNK_LOOKS {
+            if is_trickling {
+                store.put(COLUMN, &key(u64::MAX / 2 + late), b"late").expect("put");
+                late += 1;
+                seal_all(&store, &io);
+            }
+            io.advance_clock(Nanoseconds(1_000_000_000));
+            settle(&io);
+        }
+        let after = tree_bytes(&store);
+        eprintln!("trickle {is_trickling}: tree {} MiB loaded, {} MiB after {SHRUNK_LOOKS} s", loaded >> 20, after >> 20);
+        assert!(after * 2 < loaded, "the tree holds {after} B of the {loaded} B it grew to");
+        for number in (0..SHRUNK_KEYS).step_by(7) {
+            let expected: Option<&[u8]> = (number % 8 == 0).then_some(b"value");
+            assert_eq!(read(&store, &key(number)).as_deref(), expected, "key {number}");
+        }
+        for number in 0..late {
+            assert_eq!(read(&store, &key(u64::MAX / 2 + number)).as_deref(), Some(&b"late"[..]));
+        }
+        assert_eq!(store.state.sorted_index(COLUMN).expect("an index").check(), Ok(()));
+        store.close().expect("close");
+    }
 }
 
 // merges move each kept row's entry to the listed output before the inputs go: mid-copy and after, every get answers from the

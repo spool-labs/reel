@@ -584,6 +584,12 @@ pub struct SortedReading {
     pub graves: RowCount,
     /// Grave entries taken out since open, by merges that dropped their graves and by purge walks
     pub graves_removed: u64,
+    /// The index's tree pages in memory, and the free ones among them, in bytes
+    pub tree_bytes: ByteCount,
+    pub tree_free_bytes: ByteCount,
+    /// The shared value pool's pages in memory and the free ones among them, in bytes, on the index that owns it and 0 on the rest
+    pub value_bytes: ByteCount,
+    pub value_free_bytes: ByteCount,
     pub capacity: RowCount,
     pub rows_past_capacity: RowCount,
     pub is_marked: bool,

@@ -437,6 +437,50 @@ fn a_purge_walk_takes_out_the_graves_its_floor_passed() {
     assert!(!index.is_purge_due(|| WritePlace(u64::MAX)));
 }
 
+// a walk over an index that lost seven keys in eight takes the graves out, packs the sparse leaves in one pass to near what the
+// live keys fill, and keeps every live key
+#[test]
+fn a_walk_packs_a_sparse_index() {
+    let keys = 400_000u64;
+    let index = SortedKeys::new(16, RowCount(keys)).expect("build index");
+    let key_of = |key: u64| {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&key.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+        bytes
+    };
+    for key in 0..keys {
+        index.upsert(&key_of(key), entry(key + 1, false), Floors::at(WritePlace(0)));
+    }
+    for key in (0..keys).filter(|key| key % 8 != 0) {
+        index.upsert(&key_of(key), entry(keys + key + 1, true), Floors::at(WritePlace(0)));
+    }
+    let used = |index: &SortedKeys| u64::from(index.page_count() - index.free_pages());
+    let loaded = used(&index);
+    assert!(index.is_purge_due(|| WritePlace(u64::MAX)));
+    for part in 0..PARTS {
+        let mut from = None;
+        loop {
+            let step = index.purge_step(part, from.as_ref(), WritePlace(u64::MAX));
+            assert!(step.leaves <= 4, "a step went through {} leaves", step.leaves);
+            if step.next.is_none() {
+                break;
+            }
+            from = step.next;
+        }
+    }
+    index.end_purge(WritePlace(NO_FLOOR));
+    let dense = index.entry_count().0.div_ceil(index.leaf_capacity() as u64 * 3 / 4);
+    assert_eq!(index.entry_count(), RowCount(keys / 8));
+    assert_eq!(index.grave_count(), RowCount(0));
+    assert!(used(&index) * 3 < loaded, "{} pages in use of the {loaded} loaded", used(&index));
+    assert!(used(&index) <= dense * 2, "{} pages in use for {dense} dense", used(&index));
+    assert!(!index.is_purge_due(|| WritePlace(u64::MAX)), "a packed index asks for another walk");
+    for key in 0..keys {
+        assert_eq!(index.find(&key_of(key)).is_some(), key % 8 == 0, "key {key}");
+    }
+    assert_eq!(index.check(), Ok(()));
+}
+
 // a drop gives every page back and marks the index from segment 0 with every entry counted past capacity, the parts read empty,
 // and the index takes rows again and clears its mark once a refill puts them back
 #[test]
@@ -703,7 +747,18 @@ fn a_refill_grows_its_room_to_a_quarter_past_its_plan() {
 #[test]
 fn a_clear_keeps_the_floor_of_a_row_missed_beside_it() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    const ROUNDS: u64 = 3_000_000;
+    // the race shows by chance, about once in 400,000 rounds on a Mac, so the test runs for a time and not a count
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+    const LOOK_EVERY: u64 = 4_096;
+    const SPINS_BEFORE_YIELD: u32 = 4_096;
+    let spin = |spins: &mut u32| {
+        *spins += 1;
+        if *spins < SPINS_BEFORE_YIELD {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    };
     let index = SortedKeys::new(16, RowCount(1)).expect("build index");
     let key_of = |key: u64, low: u8| {
         let mut bytes = [0; 16];
@@ -737,17 +792,17 @@ fn a_clear_keeps_the_floor_of_a_row_missed_beside_it() {
     let (mut put_back, mut cleared_first) = (0u64, 0u64);
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let mut last = 0;
+            let (mut last, mut spins) = (0, 0);
             loop {
                 let turn = go.load(Ordering::Acquire);
                 if turn == last {
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
-                    std::hint::spin_loop();
+                    spin(&mut spins);
                     continue;
                 }
-                last = turn;
+                (last, spins) = (turn, 0);
                 let round = turn - 1;
                 // the seal's second missed row, under the same floors as its first
                 let upserted = index.upsert(&second, row_at(base_of(round) + 6, round), seal_of(round));
@@ -755,7 +810,11 @@ fn a_clear_keeps_the_floor_of_a_row_missed_beside_it() {
                 done.store(turn, Ordering::Release);
             }
         });
-        for round in 0..ROUNDS {
+        let started = std::time::Instant::now();
+        for round in 0.. {
+            if round % LOOK_EVERY == 0 && started.elapsed() > BUDGET {
+                break;
+            }
             if let Some(mark) = index.mark() {
                 assert!(index.clear_mark(mark, index.past_capacity()), "the reset clear failed");
             }
@@ -767,8 +826,9 @@ fn a_clear_keeps_the_floor_of_a_row_missed_beside_it() {
             }
             // the refill that began before the seal ends: it counted one missed row
             let is_cleared = index.clear_mark(segment_of(round), RowCount(1));
+            let mut spins = 0;
             while done.load(Ordering::Acquire) != round + 1 {
-                std::hint::spin_loop();
+                spin(&mut spins);
             }
             put_back += u64::from(!is_cleared);
             cleared_first += u64::from(is_cleared && index.mark().is_none());
